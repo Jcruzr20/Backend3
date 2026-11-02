@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.responses import Response
@@ -33,7 +33,6 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from apscheduler.schedulers.background import BackgroundScheduler
-from collections import defaultdict
 
 load_dotenv()
 
@@ -95,7 +94,7 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 _connection_pool = None
 
 
-def _crear_pool_conexiones():
+def _crear_pool_conexiones(): #-------------------------------Creacion del pool - datos de conexion------
     global _connection_pool
     _connection_pool = pool.ThreadedConnectionPool(
         minconn=2,
@@ -137,7 +136,7 @@ class _ConexionDelPool:
         return getattr(self._conexion_real, nombre)
 
 
-def get_connection():
+def get_connection():   #---------------------------------Conexion de pool
     global _connection_pool
     if _connection_pool is None:
         _crear_pool_conexiones()
@@ -212,9 +211,6 @@ def revisar_contratos_por_vencer():
         )
         contratos = cursor.fetchall()
 
-        cursor.execute("SELECT correo_institucional FROM cuenta_acceso WHERE rol = 'admin' AND activo = TRUE")
-        correos_admin = [r[0] for r in cursor.fetchall()]
-
         for (contrato_id, trabajador_id, tipo_contrato, fecha_vencimiento,
              renovado, primer_nombre, ap_paterno, ap_materno, rut) in contratos:
             dias_restantes = (fecha_vencimiento - hoy).days
@@ -251,27 +247,9 @@ def revisar_contratos_por_vencer():
                 cursor.execute(
                     """INSERT INTO notificacion
                        (tipo, mensaje, urgente, canal, dias_restantes, trabajador_id, contrato_id)
-                       VALUES (%s, %s, %s, 'Correo', %s, %s, %s)""",
+                       VALUES (%s, %s, %s, 'Sistema', %s, %s, %s)""",
                     (tipo_alerta, mensaje, es_urgente, dias_restantes, trabajador_id, contrato_id)
                 )
-
-                prefijo_asunto = "URGENTE: " if es_urgente else ""
-                etiqueta_urgente = (
-                    '<p style="color:#DC2626;font-weight:bold;">⚠ URGENTE</p>'
-                    if es_urgente else ""
-                )
-                asunto = f"{prefijo_asunto}Alerta: contrato de {nombre_completo} vence el {fecha_str}"
-                contenido_html = f"""
-                    <h3>Alerta de vencimiento de contrato</h3>
-                    {etiqueta_urgente}
-                    <p><b>Nombre completo:</b> {nombre_completo}</p>
-                    <p><b>RUT:</b> {rut}</p>
-                    <p><b>Tipo de contrato:</b> {tipo_contrato}</p>
-                    <p><b>Fecha de vencimiento:</b> {fecha_str}</p>
-                    <p>Quedan {dias_restantes} dia(s) para el vencimiento de este contrato.</p>
-                """
-                for correo in correos_admin:
-                    enviar_email(correo, asunto, contenido_html)
 
         conn.commit()
         cursor.close(); conn.close()
@@ -295,6 +273,39 @@ def _formatear_rut(rut_crudo: str) -> str:
     grupos = [cuerpo_invertido[i:i+3] for i in range(0, len(cuerpo_invertido), 3)]
     cuerpo_formateado = ".".join(grupos)[::-1]
     return f"{cuerpo_formateado}-{dv}"
+
+
+def _rut_sin_puntos(rut: str) -> str:
+    """
+    Forma canonica de COMPARACION de un RUT: sin puntos ni espacios y
+    con la K en mayuscula. Se usa en toda busqueda o chequeo de
+    duplicados por RUT, para que '13.184.896-k', '13.184.896-K' y
+    '13184896-K' sean siempre la misma persona.
+    """
+    return re.sub(r"[.\s]", "", rut or "").upper()
+
+
+def normalizar_y_validar_rut(rut: str):
+    """
+    Para RUT NUEVOS (creacion de personas). Devuelve (rut, None) con el
+    RUT en formato xx.xxx.xxx-X (K siempre mayuscula) o (None, mensaje)
+    si el formato o el digito verificador (modulo 11) no son validos.
+    """
+    limpio = _rut_sin_puntos(rut)
+    if "-" not in limpio and len(limpio) >= 2:
+        limpio = limpio[:-1] + "-" + limpio[-1]
+    if not re.match(r"^\d{7,8}-[\dK]$", limpio):
+        return None, "Formato de RUT invalido. Use xx.xxx.xxx-x"
+    cuerpo, dv = limpio.split("-")
+    suma, mult = 0, 2
+    for ch in reversed(cuerpo):
+        suma += int(ch) * mult
+        mult = 2 if mult == 7 else mult + 1
+    resto = suma % 11
+    esperado = "0" if resto == 0 else ("K" if resto == 1 else str(11 - resto))
+    if dv != esperado:
+        return None, "El digito verificador del RUT no es valido"
+    return _formatear_rut(limpio), None
 
 
 def revisar_vacaciones_progresivas():
@@ -322,22 +333,20 @@ def revisar_vacaciones_progresivas():
 
         cursor.execute(
             """SELECT t.trabajador_id, t.meses_cotizados_previos, p.fecha_ingreso,
-                      p.primer_nombre, p.apellido_paterno, p.apellido_materno, p.rut
+                      p.primer_nombre, p.apellido_paterno, p.apellido_materno, p.rut,
+                      (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
                FROM trabajador t
                JOIN persona p ON p.persona_id = t.persona_id
                WHERE p.activo = TRUE"""
         )
         trabajadores = cursor.fetchall()
 
-        cursor.execute("SELECT correo_institucional FROM cuenta_acceso WHERE rol = 'admin' AND activo = TRUE")
-        correos_admin = [r[0] for r in cursor.fetchall()]
-
         for (trabajador_id, meses_previos, fecha_ingreso,
-             primer_nombre, ap_paterno, ap_materno, rut) in trabajadores:
+             primer_nombre, ap_paterno, ap_materno, rut, fecha_cert) in trabajadores:
             if not fecha_ingreso:
                 continue
 
-            resultado = calcular_dias_progresivos(fecha_ingreso, meses_previos or 0)
+            resultado = calcular_dias_progresivos(fecha_ingreso, meses_previos or 0, fecha_cert)
             if not resultado["cumple_progresivos"] or resultado["dias_prog_calculados"] <= 0:
                 continue
 
@@ -358,22 +367,9 @@ def revisar_vacaciones_progresivas():
             )
             cursor.execute(
                 """INSERT INTO notificacion (tipo, mensaje, urgente, canal, trabajador_id)
-                   VALUES ('Vacaciones_Progresivas', %s, FALSE, 'Correo', %s)""",
+                   VALUES ('Vacaciones_Progresivas', %s, FALSE, 'Sistema', %s)""",
                 (mensaje, trabajador_id)
             )
-
-            asunto = f"Vacaciones Progresivas disponibles: {nombre_completo}"
-            contenido_html = f"""
-                <h3>Beneficio de Vacaciones Progresivas alcanzado</h3>
-                <p><b>Nombre completo:</b> {nombre_completo}</p>
-                <p><b>RUT:</b> {rut_formateado}</p>
-                <p><b>Días progresivos a los que tiene derecho:</b> {dias_progresivos}</p>
-                <p>Este trabajador ya acumuló 120 meses de cotizaciones totales (previas + antigüedad en la
-                clínica) y cumplió además los 3 años adicionales de antigüedad exigidos por el Art. 68 del
-                Código del Trabajo.</p>
-            """
-            for correo in correos_admin:
-                enviar_email(correo, asunto, contenido_html)
 
         conn.commit()
         cursor.close(); conn.close()
@@ -458,7 +454,7 @@ def crear_token(data: dict) -> str:
     datos.update({"exp": expiracion})
     return jwt.encode(datos, SECRET_KEY, algorithm=ALGORITHM)
 
-def verificar_token(token: str = Depends(oauth2_scheme)):
+def verificar_token(token: str = Depends(oauth2_scheme)):  #────────────────────────────────────────── VERIFICAR TOKEN──────────────────────────────────────────
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         correo = payload.get("sub")
@@ -634,7 +630,7 @@ def ver_log_errores_tecnicos(nivel: str = None, payload: dict = Depends(verifica
         return {"success": False, "mensaje": f"Error al consultar el log: {e}"}
 
 
-def verificar_rol(payload: dict, roles_permitidos: list):
+def verificar_rol(payload: dict, roles_permitidos: list): #────────────────────────────────────────── VERIFICAR rol──────────────────────────────────────────
     rol = payload.get("rol", "")
     if rol not in roles_permitidos:
         raise HTTPException(status_code=403, detail="No tienes permiso para esta accion")
@@ -776,6 +772,7 @@ class DecisionVacacionesRequest(BaseModel):
 class CotizacionesRequest(BaseModel):
     meses_cotizados_previos: int
     afp: str
+    fecha_presentacion_certificado: str = None  # 'YYYY-MM-DD' (opcional)
 
 class EmpleadoRequest(BaseModel):
     rut: str
@@ -814,8 +811,12 @@ class RolRequest(BaseModel):
     rol: str
     trabajadores_equipo: list[int] = None  # solo se usa cuando rol == 'jefe'
 
+class RechazarCuentaRequest(BaseModel):
+    cuenta_id: int
+
 class CompletarCuentaRequest(BaseModel):
     cuenta_id:          int
+    codigo:             str = ""
     rut:                str
     primer_nombre:      str
     segundo_nombre:     str = ""
@@ -1075,7 +1076,7 @@ class CalculoProporcionalRequest(BaseModel):
 
 
 # ── CALCULO DIAS PROGRESIVOS (Art. 68) — INTERPRETACION B ────
-def calcular_dias_progresivos(fecha_ingreso, meses_previos: int) -> dict:
+def calcular_dias_progresivos(fecha_ingreso, meses_previos: int, fecha_presentacion_certificado=None) -> dict:
     """
     Algoritmo Art. 68 Codigo del Trabajo Chile - Interpretacion B.
 
@@ -1087,6 +1088,15 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int) -> dict:
 
     Los dias progresivos son ACUMULATIVOS anio a anio (no solo el nivel
     vigente): 1+1+1+2+2 = 7, no el ultimo valor (2).
+
+    fecha_presentacion_certificado (opcional): fecha en que el trabajador
+    presento el certificado AFP de cotizaciones previas. Un aniversario
+    solo DEVENGA su dia si el certificado ya estaba presentado ese dia
+    (fecha_aniversario >= fecha_presentacion). El dia de un aniversario
+    anterior se pierde, pero el nivel de la escala NO se altera (se sigue
+    calculando desde la fecha de inicio del beneficio). Si es None, o si
+    el trabajador no tiene meses previos (no hay certificado), no se
+    aplica ninguna restriccion.
     """
     hoy = dt.date.today()
     meses_previos_lim = min(int(meses_previos or 0), 120)
@@ -1103,9 +1113,16 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int) -> dict:
             "anos_desde_inicio":      0,
             "cumple_progresivos":     False,
             "meses_faltantes":        meses_hasta_beneficio,
+            "aniversarios_sin_devengar": 0,
         }
 
+    # La restriccion solo aplica si hay certificado (meses previos > 0)
+    fecha_cert = fecha_presentacion_certificado if int(meses_previos or 0) > 0 else None
+    if isinstance(fecha_cert, dt.datetime):
+        fecha_cert = fecha_cert.date()
+
     total_acumulado = 0
+    sin_devengar = 0
     ano_iter = fecha_inicio_ben.year
 
     while True:
@@ -1119,7 +1136,10 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int) -> dict:
 
         anos_transcurridos = relativedelta(fecha_ese_ano, fecha_inicio_ben).years
         nivel_ese_ano = (anos_transcurridos // 3) + 1
-        total_acumulado += nivel_ese_ano
+        if fecha_cert is not None and fecha_ese_ano < fecha_cert:
+            sin_devengar += 1   # certificado aun no presentado: dia perdido
+        else:
+            total_acumulado += nivel_ese_ano
         ano_iter += 1
 
     anos_completos = relativedelta(hoy, fecha_inicio_ben).years
@@ -1130,6 +1150,7 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int) -> dict:
         "anos_desde_inicio":      anos_completos,
         "cumple_progresivos":     True,
         "meses_faltantes":        0,
+        "aniversarios_sin_devengar": sin_devengar,
     }
 
 # ── HELPER: SALDO NORMAL REAL DISPONIBLE ─────────────────────
@@ -1208,12 +1229,14 @@ def login(data: LoginRequest):
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT ca.cuenta_id, ca.contrasena, ca.rol,
+            f"""SELECT ca.cuenta_id, ca.contrasena, ca.rol,
                     COALESCE(p.primer_nombre || ' ' || p.apellido_paterno || ' ' || p.apellido_materno, 'Usuario') AS nombre_completo,
                     COALESCE(p.cargo, '—') AS cargo,
                     ca.activo, ca.intentos_fallidos, ca.bloqueada_hasta,
                     COALESCE(p.persona_id, 0) AS persona_id,
-                    ca.cuenta_verificada
+                    ca.cuenta_verificada,
+                    ca.estado_cuenta, ca.codigo_vinculacion,
+                    COALESCE({_SQL_SOLICITUD_VENCIDA}, FALSE) AS solicitud_vencida
             FROM cuenta_acceso ca
             LEFT JOIN persona p ON p.persona_id = ca.persona_id
             WHERE ca.correo_institucional = %s""",
@@ -1226,17 +1249,31 @@ def login(data: LoginRequest):
         if not result:
             return {"success": False, "mensaje": "Correo o contrasena incorrectos"}
 
-        cuenta_id, contrasena_bd, rol, nombre_completo, cargo, activo, intentos_fallidos, bloqueada_hasta, persona_id, cuenta_verificada = result
+        (cuenta_id, contrasena_bd, rol, nombre_completo, cargo, activo, intentos_fallidos,
+         bloqueada_hasta, persona_id, cuenta_verificada,
+         estado_cuenta, codigo_vinculacion, solicitud_vencida) = result
 
         if not activo:
             return {"success": False, "mensaje": "Tu cuenta esta desactivada. Contacta al administrador."}
 
-        if not cuenta_verificada:
+        if MODO_ACTIVACION_CUENTA == "correo" and not cuenta_verificada:
             return {"success": False, "mensaje": "Debes activar tu cuenta antes de iniciar sesion. Revisa el correo de verificacion que te enviamos, o solicita uno nuevo si ya expiro.", "cuenta_no_verificada": True}
 
         if bloqueada_hasta and datetime.utcnow() < bloqueada_hasta:
             minutos_restantes = int((bloqueada_hasta - datetime.utcnow()).seconds / 60) + 1
             return {"success": False, "mensaje": f"Cuenta bloqueada. Intenta nuevamente en {minutos_restantes} minuto(s)."}
+
+        # Si el bloqueo ya vencio, el contador parte de cero: sin esto, un
+        # solo error posterior volveria a bloquear la cuenta.
+        if bloqueada_hasta:
+            connr = get_connection()
+            cursorr = connr.cursor()
+            cursorr.execute(
+                "UPDATE cuenta_acceso SET intentos_fallidos = 0, bloqueada_hasta = NULL WHERE cuenta_id = %s",
+                (cuenta_id,)
+            )
+            connr.commit(); cursorr.close(); connr.close()
+            intentos_fallidos = 0
 
         if not verificar_contrasena(data.contrasena, contrasena_bd):
             nuevos_intentos = intentos_fallidos + 1
@@ -1266,6 +1303,24 @@ def login(data: LoginRequest):
         )
         conn2.commit(); cursor2.close(); conn2.close()
 
+        # Activacion manual: la contraseña ya fue comprobada, asi que
+        # recien ahora es seguro informar el estado de la solicitud.
+        if MODO_ACTIVACION_CUENTA == "manual" and estado_cuenta != "activa":
+            if estado_cuenta == "pendiente":
+                if solicitud_vencida:
+                    conn3 = get_connection()
+                    cursor3 = conn3.cursor()
+                    _purgar_solicitudes_vencidas(cursor3)
+                    conn3.commit(); cursor3.close(); conn3.close()
+                    return {"success": False, "mensaje": "Tu solicitud venció porque pasaron más de 3 días sin ser aprobada. Regístrate nuevamente para generar un nuevo código.", "solicitud_vencida": True}
+                return {
+                    "success": False,
+                    "mensaje": "Tu solicitud está pendiente de aprobación. Entrega tu código de vinculación al administrador para habilitar tu cuenta.",
+                    "cuenta_pendiente": True,
+                    "codigo_vinculacion": codigo_vinculacion,
+                }
+            return {"success": False, "mensaje": "Tu solicitud de cuenta fue rechazada. Contacta al administrador."}
+
         token = crear_token({
             "sub": data.correo,
             "cuenta_id": int(cuenta_id),
@@ -1289,9 +1344,58 @@ def login(data: LoginRequest):
     except Exception as e:
         return {"success": False, "mensaje": f"Error del servidor: {str(e)}"}
 
+# ══════════════════════════════════════════════════════════════
+# ACTIVACION DE CUENTAS
+# "manual" (por defecto): el trabajador se registra, el sistema le
+# muestra un codigo de 6 digitos y el administrador aprueba la
+# solicitud en Cuentas pendientes ingresando ese codigo. No usa correo.
+# "correo": flujo anterior (enlace de activacion por correo). Queda
+# listo para usarse cuando la clinica verifique su dominio en Resend:
+# basta con definir la variable de entorno MODO_ACTIVACION_CUENTA=correo.
+# ══════════════════════════════════════════════════════════════
+MODO_ACTIVACION_CUENTA = os.getenv("MODO_ACTIVACION_CUENTA", "manual").strip().lower()
+if MODO_ACTIVACION_CUENTA not in ("manual", "correo"):
+    MODO_ACTIVACION_CUENTA = "manual"
+
+DIAS_VIGENCIA_SOLICITUD = 3          # dias que dura una solicitud pendiente
+MAX_SOLICITUDES_POR_IP_HORA = 40     # tope de solicitudes por IP en 1 hora
+
+# Condicion SQL reutilizable: la solicitud ya supero su vigencia.
+# fecha_solicitud se guarda en UTC (sin zona), igual que esta comparacion.
+_SQL_SOLICITUD_VENCIDA = (
+    f"ca.fecha_solicitud < ((NOW() AT TIME ZONE 'UTC') - INTERVAL '{DIAS_VIGENCIA_SOLICITUD} days')"
+)
+
+
+def _ip_cliente(request: Request) -> str:
+    """IP del cliente (detras de un proxy como Railway viene en X-Forwarded-For)."""
+    reenviada = request.headers.get("x-forwarded-for", "")
+    if reenviada:
+        return reenviada.split(",")[0].strip()[:45]
+    return (request.client.host if request.client else "desconocida")[:45]
+
+
+def _generar_codigo_vinculacion() -> str:
+    """Codigo de 6 digitos generado con un generador criptografico."""
+    return "".join(secrets.choice(string.digits) for _ in range(6))
+
+
+def _purgar_solicitudes_vencidas(cursor):
+    """Elimina las solicitudes pendientes que superaron su vigencia."""
+    cursor.execute(
+        f"""DELETE FROM verificacion_cuenta WHERE cuenta_id IN (
+                SELECT ca.cuenta_id FROM cuenta_acceso ca
+                WHERE ca.estado_cuenta = 'pendiente' AND {_SQL_SOLICITUD_VENCIDA})"""
+    )
+    cursor.execute(
+        f"""DELETE FROM cuenta_acceso ca
+            WHERE ca.estado_cuenta = 'pendiente' AND {_SQL_SOLICITUD_VENCIDA}"""
+    )
+
+
 # ── REGISTRO ──────────────────────────────────────────────────
 @app.post("/registro")
-def registro(data: RegistroRequest):
+def registro(data: RegistroRequest, request: Request):
     try:
         if not re.match(r'^[a-zA-Z0-9.\-]+@accaconcagua\.cl$', data.correo):
             return {"success": False, "mensaje": "Debes usar tu correo institucional @accaconcagua.cl"}
@@ -1302,31 +1406,63 @@ def registro(data: RegistroRequest):
         if ' ' in data.contrasena:
             return {"success": False, "mensaje": "La contraseña no puede contener espacios"}
 
+        modo_manual = (MODO_ACTIVACION_CUENTA == "manual")
         conn = get_connection()
         cursor = conn.cursor()
 
+        ip = None
+        if modo_manual:
+            # Las solicitudes vencidas se limpian primero: asi el correo
+            # de una solicitud vieja queda libre para registrarse otra vez.
+            _purgar_solicitudes_vencidas(cursor)
+            ip = _ip_cliente(request)
+            cursor.execute(
+                """SELECT COUNT(*) FROM cuenta_acceso
+                   WHERE ip_solicitud = %s
+                     AND fecha_solicitud > ((NOW() AT TIME ZONE 'UTC') - INTERVAL '1 hour')""",
+                (ip,)
+            )
+            if cursor.fetchone()[0] >= MAX_SOLICITUDES_POR_IP_HORA:
+                conn.commit(); cursor.close(); conn.close()
+                return {"success": False, "mensaje": "Se alcanzó el máximo de solicitudes desde tu conexión. Intenta nuevamente más tarde."}
+
         cursor.execute("SELECT cuenta_id FROM cuenta_acceso WHERE correo_institucional = %s", (data.correo,))
         if cursor.fetchone():
-            cursor.close(); conn.close()
+            conn.commit(); cursor.close(); conn.close()
             return {"success": False, "mensaje": "Este correo ya esta registrado"}
 
         cursor.execute("SELECT persona_id FROM persona WHERE correo_institucional = %s", (data.correo,))
         persona = cursor.fetchone()
+        persona_id = persona[0] if persona else None
         contrasena_hash = encriptar_contrasena(data.contrasena)
 
-        if persona:
+        if modo_manual:
+            codigo = _generar_codigo_vinculacion()
             cursor.execute(
-                """INSERT INTO cuenta_acceso (correo_institucional, contrasena, rol, persona_id)
-                   VALUES (%s, %s, 'usuario', %s) RETURNING cuenta_id""",
-                (data.correo, contrasena_hash, persona[0])
+                """INSERT INTO cuenta_acceso
+                       (correo_institucional, contrasena, rol, persona_id, cuenta_verificada,
+                        estado_cuenta, codigo_vinculacion, fecha_solicitud, ip_solicitud)
+                   VALUES (%s, %s, 'usuario', %s, FALSE,
+                           'pendiente', %s, (NOW() AT TIME ZONE 'UTC'), %s)
+                   RETURNING cuenta_id""",
+                (data.correo, contrasena_hash, persona_id, codigo, ip)
             )
-        else:
-            cursor.execute(
-                """INSERT INTO cuenta_acceso (correo_institucional, contrasena, rol)
-                   VALUES (%s, %s, 'usuario') RETURNING cuenta_id""",
-                (data.correo, contrasena_hash)
-            )
+            nuevo_id = cursor.fetchone()[0]
+            conn.commit(); cursor.close(); conn.close()
+            return {
+                "success": True,
+                "mensaje": "Solicitud enviada. Informa al administrador tu correo y tu código para que habilite tu cuenta.",
+                "cuenta_id": nuevo_id,
+                "codigo_vinculacion": codigo,
+                "requiere_aprobacion": True,
+            }
 
+        # Modo "correo" (flujo anterior: enlace de activacion por correo)
+        cursor.execute(
+            """INSERT INTO cuenta_acceso (correo_institucional, contrasena, rol, persona_id)
+               VALUES (%s, %s, 'usuario', %s) RETURNING cuenta_id""",
+            (data.correo, contrasena_hash, persona_id)
+        )
         nuevo_id = cursor.fetchone()[0]
         conn.commit(); cursor.close(); conn.close()
 
@@ -1339,7 +1475,7 @@ def registro(data: RegistroRequest):
         }
 
     except Exception as e:
-        return {"success": False, "mensaje": f"Error del servidor: {str(e)}"}
+        return {"success": False, "mensaje": manejar_error_interno(e, modulo="Registro")}
 
 # ── VERIFICAR CUENTA (click en el enlace del correo) ────────────
 @app.get("/verificar-cuenta/{token}")
@@ -1378,6 +1514,10 @@ def verificar_cuenta(token: str):
 @app.post("/reenviar-verificacion")
 def reenviar_verificacion(data: ReenviarVerificacionRequest):
     try:
+        if MODO_ACTIVACION_CUENTA == "manual":
+            # Sin correos de activacion: evita que alguien use este endpoint
+            # para disparar envios a correos ajenos.
+            return {"success": False, "mensaje": "Esta función no está disponible. Contacta al administrador."}
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
@@ -1587,6 +1727,7 @@ def get_mis_solicitudes(anio: int = None, payload: dict = Depends(verificar_toke
 @app.get("/admin/solicitudes-vacaciones")
 def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         conn = get_connection()
         cursor = conn.cursor()
         query = """
@@ -1647,6 +1788,8 @@ def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = 
                 "expandida":       False,
             })
         return {"success": True, "solicitudes": solicitudes}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -1654,6 +1797,7 @@ def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = 
 @app.put("/admin/solicitudes-vacaciones/{id_solicitud}")
 def decidir_solicitud(id_solicitud: int, data: DecisionVacacionesRequest, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         if data.estado not in ['Aprobada', 'Rechazada']:
             return {"success": False, "mensaje": "Estado invalido"}
         if data.estado == 'Rechazada' and len(data.observacion.strip()) < 10:
@@ -1756,65 +1900,12 @@ def decidir_solicitud(id_solicitud: int, data: DecisionVacacionesRequest, payloa
 
         conn.commit()
 
-        # ── Notificacion por correo institucional, en AMBOS resultados ──
-        # (Aprobada/Rechazada), con estado, fechas, dias habiles y, si
-        # corresponde, la observacion de rechazo. Se envia de inmediato
-        # al momento de la decision, por lo que siempre queda dentro
-        # de las 24 horas que exige el requisito.
-        conn3 = get_connection()
-        cursor3 = conn3.cursor()
-        cursor3.execute(
-            """SELECT p.correo_institucional FROM trabajador t
-               JOIN persona p ON p.persona_id = t.persona_id
-               WHERE t.trabajador_id = %s""",
-            (trabajador_id,)
-        )
-        r3 = cursor3.fetchone()
-        cursor3.close(); conn3.close()
-
-        if r3:
-            aprobada = data.estado == 'Aprobada'
-            color = "#059669" if aprobada else "#EF4444"
-            fecha_inicio_str = fi.strftime('%d/%m/%Y') if fi else '—'
-            fecha_fin_str = ff.strftime('%d/%m/%Y') if ff else '—'
-            tipo_dias_legible = 'progresivas' if tipo_dias == 'progresivo' else 'normales'
-
-            bloque_observacion = f"""
-                <div style="background-color: #FEE2E2; padding: 15px; border-radius: 8px; margin: 20px 0;">
-                    <p style="margin: 0;"><strong>Motivo:</strong> {data.observacion}</p>
-                </div>
-            """ if not aprobada else ""
-
-            html = f"""
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-                <div style="background-color: #001E42; padding: 20px; text-align: center;">
-                    <h1 style="color: white; margin: 0;">Clínica Aconcagua</h1>
-                </div>
-                <div style="padding: 30px; background-color: #f8fafc;">
-                    <h2 style="color: {color};">Solicitud de Vacaciones {'Aprobada' if aprobada else 'Rechazada'}</h2>
-                    <p>Estimado/a <strong>{nombre}</strong>,</p>
-                    <p>Su solicitud de vacaciones ({tipo_dias_legible}) ha sido
-                    <strong style="color: {color};">{'aprobada' if aprobada else 'rechazada'}</strong>.</p>
-                    <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-                        <tr><td style="padding: 6px 0; color: #64748B;">Estado:</td><td style="padding: 6px 0; font-weight: bold;">{data.estado}</td></tr>
-                        <tr><td style="padding: 6px 0; color: #64748B;">Fecha de inicio:</td><td style="padding: 6px 0; font-weight: bold;">{fecha_inicio_str}</td></tr>
-                        <tr><td style="padding: 6px 0; color: #64748B;">Fecha de término:</td><td style="padding: 6px 0; font-weight: bold;">{fecha_fin_str}</td></tr>
-                        <tr><td style="padding: 6px 0; color: #64748B;">Días hábiles:</td><td style="padding: 6px 0; font-weight: bold;">{dias}</td></tr>
-                    </table>
-                    {bloque_observacion}
-                    <p>Para más información, contacte al área de Recursos Humanos.</p>
-                    <p>Atentamente,<br><strong>Sistema de Remuneraciones</strong><br>Clínica Aconcagua</p>
-                </div>
-            </div>
-            """
-            enviar_email(
-                destinatario=r3[0],
-                asunto=f"Solicitud de Vacaciones {'Aprobada' if aprobada else 'Rechazada'} - Clínica Aconcagua",
-                contenido_html=html,
-            )
-
+        # El trabajador consulta el resultado (estado, fechas y motivo de
+        # rechazo) en su Historial de vacaciones; ya no se envia correo.
         cursor.close(); conn.close()
         return {"success": True, "pdf_disponible": data.estado == 'Aprobada', "mensaje": f"Solicitud {data.estado.lower()} correctamente"}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -3489,7 +3580,7 @@ def listar_asignaciones_no_imponibles(trabajador_id: int = None, periodo: str = 
 # evalua por "razonabilidad"), asi que la clinica definio montos
 # fijos mensuales en vez de un tope diario: se registran siempre
 # integramente como no imponibles, sin excedente.
-MONTO_FIJO_MOVILIZACION = 50000
+MONTO_FIJO_MOVILIZACION = 60000
 MONTO_FIJO_COLACION = 60000
 
 
@@ -4583,7 +4674,7 @@ def _calcular_afp_salud_interno(persona_id: int, periodo: str, payload: dict) ->
         tipo_afp, institucion_salud = contrato_row
 
         cursor.execute(
-            "SELECT tasa_total_porcentaje FROM config_tasas_afp WHERE nombre_afp = %s",
+            "SELECT tasa_total_porcentaje FROM config_tasas_afp WHERE LOWER(TRIM(nombre_afp)) = LOWER(TRIM(%s))",
             (tipo_afp,)
         )
         afp_row = cursor.fetchone()
@@ -4593,7 +4684,7 @@ def _calcular_afp_salud_interno(persona_id: int, periodo: str, payload: dict) ->
         tasa_afp = float(afp_row[0])
 
         cursor.execute(
-            "SELECT tasa_porcentaje FROM config_tasas_salud WHERE institucion = %s",
+            "SELECT tasa_porcentaje FROM config_tasas_salud WHERE LOWER(TRIM(institucion)) = LOWER(TRIM(%s))",
             (institucion_salud,)
         )
         salud_row = cursor.fetchone()
@@ -5088,7 +5179,7 @@ def listar_retencion_honorario(payload: dict = Depends(verificar_token)):
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
 
-@app.post("/admin/liquidacion-honorario")
+@app.post("/admin/liquidacion-honorario") #______________________________________Liquidacion Honorario_______________________________________________________
 def calcular_liquidacion_honorario(data: LiquidacionHonorarioRequest, payload: dict = Depends(verificar_token)):
     """
     Honorario Líquido = Honorario Bruto - (Honorario Bruto x % de
@@ -6157,27 +6248,7 @@ def decidir_anticipo_excepcional(anticipo_id: int, data: DecisionAnticipoRequest
         cursor.close(); conn.close()
 
         aprobado = data.estado == "aprobado"
-        asunto = f"Solicitud de Anticipo de Sueldo {'Aprobada' if aprobado else 'Rechazada'} - Clínica Aconcagua"
-        color = "#059669" if aprobado else "#EF4444"
-        contenido_html = f"""
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-                <div style="background-color: #001E42; padding: 20px; text-align: center;">
-                    <h1 style="color: white; margin: 0;">Clínica Aconcagua</h1>
-                </div>
-                <div style="padding: 30px; background-color: #f8fafc;">
-                    <h2 style="color: {color};">Solicitud de Anticipo de Sueldo {'Aprobada' if aprobado else 'Rechazada'}</h2>
-                    <p>Estimado/a <strong>{nombre}</strong>,</p>
-                    <p>Su solicitud de anticipo excepcional de sueldo por <strong>${monto_clp}</strong>,
-                    correspondiente al período <strong>{periodo}</strong>, ha sido
-                    <strong style="color: {color};">{'aprobada' if aprobado else 'rechazada'}</strong>.</p>
-                    {'<p>El monto sera descontado automaticamente en la liquidacion de este periodo.</p>' if aprobado else ''}
-                    {f'<div style="background-color: #FEE2E2; padding: 15px; border-radius: 8px; margin: 20px 0;"><p style="margin: 0;"><strong>Motivo:</strong> {data.observacion}</p></div>' if (not aprobado and data.observacion) else ''}
-                    <p>Atentamente,<br><strong>Sistema de Remuneraciones</strong><br>Clínica Aconcagua</p>
-                </div>
-            </div>
-        """
-        if correo:
-            enviar_email(correo, asunto, contenido_html)
+        # El trabajador ve el resultado en su pantalla de Anticipo de sueldo.
 
         return {"success": True, "mensaje": f"Anticipo {data.estado} correctamente", "pdf_disponible": aprobado}
     except Exception as e:
@@ -6193,7 +6264,8 @@ def generar_recibo_anticipo_pdf(anticipo_id: int, payload: dict = Depends(verifi
         cursor.execute(
             """SELECT a.monto_clp, a.periodo, a.estado,
                       p.primer_nombre || ' ' || p.apellido_paterno || ' ' || p.apellido_materno,
-                      p.rut, p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin
+                      p.rut, p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin,
+                      p.persona_id
                FROM anticipo_sueldo a
                JOIN trabajador t ON t.trabajador_id = a.trabajador_id
                JOIN persona p ON p.persona_id = t.persona_id
@@ -6208,7 +6280,11 @@ def generar_recibo_anticipo_pdf(anticipo_id: int, payload: dict = Depends(verifi
         if not r or r[2] != 'aprobado':
             return {"success": False, "mensaje": "Recibo no disponible"}
 
-        monto_clp, periodo, estado, nombre, rut, nombre_admin = r
+        # Solo el administrador o el propio titular del anticipo pueden ver el recibo
+        if payload.get("rol") != "admin" and r[6] != get_persona_id(payload):
+            return {"success": False, "mensaje": "Recibo no disponible"}
+
+        monto_clp, periodo, estado, nombre, rut, nombre_admin, _persona_id = r
 
         buffer = io.BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=letter, topMargin=inch, bottomMargin=inch, leftMargin=inch, rightMargin=inch)
@@ -7620,8 +7696,7 @@ def crear_bono_regla(data: BonoReglaRequest, payload: dict = Depends(verificar_t
             return {"success": False, "mensaje": "El nombre del concepto debe tener entre 3 y 100 caracteres"}
         if not _condicion_valida(data.condicion_texto):
             return {"success": False, "mensaje": "La condicion de aplicacion debe tener entre 1 y 200 caracteres"}
-        if data.clasificacion not in ("Imponible", "No imponible"):
-            return {"success": False, "mensaje": "Clasificacion invalida. Debe ser 'Imponible' o 'No imponible'"}
+        data.clasificacion = "Imponible"  # todos los bonos son imponibles
 
         tiene_monto = data.monto_fijo_clp is not None and data.monto_fijo_clp > 0
         tiene_porcentaje = data.porcentaje_base is not None and 0.01 <= data.porcentaje_base <= 100
@@ -7930,10 +8005,10 @@ def alertas_pre_cierre(periodo: str, payload: dict = Depends(verificar_token)):
         tasas_aporte_cache = {r[0]: float(r[1]) for r in cursor.fetchall()}
 
         cursor.execute("SELECT nombre_afp FROM config_tasas_afp")
-        tasas_afp_cache = {r[0] for r in cursor.fetchall()}
+        tasas_afp_cache = {(r[0] or "").strip().lower() for r in cursor.fetchall()}
 
         cursor.execute("SELECT institucion FROM config_tasas_salud")
-        tasas_salud_cache = {r[0] for r in cursor.fetchall()}
+        tasas_salud_cache = {(r[0] or "").strip().lower() for r in cursor.fetchall()}
 
         cursor.execute(
             """SELECT c.trabajador_id, c.tipo_afp, c.institucion_salud
@@ -7979,7 +8054,7 @@ def alertas_pre_cierre(periodo: str, payload: dict = Depends(verificar_token)):
 
             # ── Alerta 5: tasa de AFP del trabajador sin configurar ──
             tipo_afp_t, institucion_salud_t = mapa_afp_salud.get(trabajador_id_t, (None, None))
-            if tipo_afp_t and tipo_afp_t not in tasas_afp_cache:
+            if tipo_afp_t and tipo_afp_t.strip().lower() not in tasas_afp_cache:
                 alertas.append({
                     "trabajador": nombre_t,
                     "tipo": "Tasa de AFP sin configurar",
@@ -7988,7 +8063,7 @@ def alertas_pre_cierre(periodo: str, payload: dict = Depends(verificar_token)):
                 })
 
             # ── Alerta 6: tasa de Institucion de Salud del trabajador sin configurar ──
-            if institucion_salud_t and institucion_salud_t not in tasas_salud_cache:
+            if institucion_salud_t and institucion_salud_t.strip().lower() not in tasas_salud_cache:
                 alertas.append({
                     "trabajador": nombre_t,
                     "tipo": "Tasa de Institución de Salud sin configurar",
@@ -8113,8 +8188,7 @@ def registrar_bono_excepcional(data: BonoExcepcionalRequest, payload: dict = Dep
             return {"success": False, "mensaje": "El monto debe ser un entero positivo mayor a 0"}
         if data.monto_clp >= 10**9:
             return {"success": False, "mensaje": "El monto no puede superar 9 digitos"}
-        if data.clasificacion not in ("Imponible", "No imponible"):
-            return {"success": False, "mensaje": "Clasificacion invalida. Debe ser 'Imponible' o 'No imponible'"}
+        data.clasificacion = "Imponible"  # todos los bonos son imponibles
 
         (_, error_periodo) = validar_periodo_mm_aaaa(data.periodo)
         if error_periodo:
@@ -8825,7 +8899,7 @@ def _armar_desglose_liquidacion(persona_id: int, periodo: str) -> dict:
         total_imponible_afp_salud=total_imponible_afp_salud,
         total_imponible_afc=total_imponible_afc,
         total_tributable=total_tributable,
-        descripciones=defaultdict(lambda:  "Descripción del ítem no disponible por el momento.", DESCRIPCIONES_CONCEPTOS),
+        descripciones=DESCRIPCIONES_CONCEPTOS,
         bonos_condicionales_imponibles_total=desglose_base["bonos_condicionales_imponibles_total"],
         bonos_condicionales_no_imponibles_total=desglose_base["bonos_condicionales_no_imponibles_total"],
         detalle_prestamos=detalle_prestamos,
@@ -9797,6 +9871,7 @@ def panel_liquidacion_completa(persona_id: int, periodo: str, payload: dict = De
 @app.get("/admin/alertas-articulo-70")
 def get_alertas_articulo_70(payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
@@ -9833,6 +9908,8 @@ def get_alertas_articulo_70(payload: dict = Depends(verificar_token)):
 
         alertas.sort(key=lambda a: a["periodos_acumulados"], reverse=True)
         return {"success": True, "alertas": alertas, "count": len(alertas)}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -9850,7 +9927,8 @@ def generar_recibo_pdf(id_solicitud: int, payload: dict = Depends(verificar_toke
                       p.rut, p.fecha_ingreso,
                       t.meses_cotizados_previos,
                       sal.dias_acumulados, sal.dias_utilizados, sal.dias_progresivos,
-                      p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin
+                      p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin,
+                      p.persona_id
                FROM solicitud_vacaciones sv
                JOIN trabajador t ON t.trabajador_id = sv.trabajador_id
                JOIN persona p ON p.persona_id = t.persona_id
@@ -9866,8 +9944,12 @@ def generar_recibo_pdf(id_solicitud: int, payload: dict = Depends(verificar_toke
         if not r or r[4] != 'Aprobada':
             return {"success": False, "mensaje": "Recibo no disponible"}
 
+        # Solo el administrador o el propio titular de la solicitud pueden ver el recibo
+        if payload.get("rol") != "admin" and r[15] != get_persona_id(payload):
+            return {"success": False, "mensaje": "Recibo no disponible"}
+
         (fi, ff, dias, tipo_dias, estado, obs, fs, nombre, rut, fecha_ingreso,
-         meses_previos, dias_acumulados, dias_utilizados, dias_progresivos, nombre_admin) = r
+         meses_previos, dias_acumulados, dias_utilizados, dias_progresivos, nombre_admin, _persona_id) = r
 
         tipo_dias = tipo_dias or 'normal'
 
@@ -10052,7 +10134,7 @@ def generar_certificado_antiguedad(payload: dict = Depends(verificar_token)):
         cursor.execute(
             """SELECT t.trabajador_id, c.contrato_id, c.fecha_ingreso, c.cargo,
                       p.primer_nombre || ' ' || p.apellido_paterno || ' ' || p.apellido_materno, p.rut,
-                      t.meses_cotizados_previos
+                      t.meses_cotizados_previos, (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
                FROM trabajador t
                JOIN persona p ON p.persona_id = t.persona_id
                LEFT JOIN contrato c ON c.trabajador_id = t.trabajador_id AND c.estado = 'activo'
@@ -10063,7 +10145,7 @@ def generar_certificado_antiguedad(payload: dict = Depends(verificar_token)):
         if not r:
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "Trabajador no encontrado"}
-        trabajador_id, contrato_id, fecha_ingreso, cargo, nombre, rut, meses_cotizados_previos = r
+        trabajador_id, contrato_id, fecha_ingreso, cargo, nombre, rut, meses_cotizados_previos, fecha_cert_prog = r
         if not contrato_id or not fecha_ingreso:
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "No se encontró un contrato registrado para generar el certificado"}
@@ -10077,7 +10159,7 @@ def generar_certificado_antiguedad(payload: dict = Depends(verificar_token)):
         vigente = finiquito_row is None
         causal_desvinculacion, fecha_termino = finiquito_row if finiquito_row else (None, None)
 
-        progresivas = calcular_dias_progresivos(fecha_ingreso, meses_cotizados_previos)
+        progresivas = calcular_dias_progresivos(fecha_ingreso, meses_cotizados_previos, fecha_cert_prog)
         dias_progresivos = progresivas["dias_prog_calculados"] if progresivas["cumple_progresivos"] else 0
 
         # Meses de antiguedad en la clinica: hasta hoy si esta vigente,
@@ -10178,6 +10260,7 @@ def descargar_mi_documento(documento_id: int, payload: dict = Depends(verificar_
 @app.post("/subir-liquidaciones")
 async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         import time as _time
         inicio = _time.monotonic()
         TIEMPO_MAXIMO_SEGUNDOS = 60
@@ -10242,8 +10325,8 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                 cursor.execute(
                     """SELECT t.trabajador_id FROM trabajador t
                        JOIN persona p ON p.persona_id = t.persona_id
-                       WHERE p.rut = %s""",
-                    (rut,)
+                       WHERE UPPER(REPLACE(p.rut, '.', '')) = %s""",
+                    (_rut_sin_puntos(rut),)
                 )
                 trabajador = cursor.fetchone()
                 if not trabajador:
@@ -10291,6 +10374,8 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
 
     except zipfile.BadZipFile:
         return {"success": False, "mensaje": "El archivo ZIP esta danado o es invalido"}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": f"Error del servidor: {str(e)}"}
 
@@ -10418,13 +10503,21 @@ def descargar_liquidacion(id_liquidacion: int, payload: dict = Depends(verificar
 @app.post("/empleados")
 def crear_empleado(data: EmpleadoRequest, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
+        rut_normalizado, error_rut = normalizar_y_validar_rut(data.rut)
+        if error_rut:
+            return {"success": False, "mensaje": error_rut}
+        data.rut = rut_normalizado
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT cuenta_id FROM cuenta_acceso WHERE correo_institucional = %s", (data.correo,))
         if cursor.fetchone():
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "El correo ya esta registrado"}
-        cursor.execute("SELECT persona_id FROM persona WHERE rut = %s", (data.rut,))
+        cursor.execute(
+            "SELECT persona_id FROM persona WHERE UPPER(REPLACE(rut, '.', '')) = %s",
+            (_rut_sin_puntos(data.rut),)
+        )
         if cursor.fetchone():
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "El RUT ya esta registrado"}
@@ -10477,6 +10570,8 @@ def crear_empleado(data: EmpleadoRequest, payload: dict = Depends(verificar_toke
         generar_y_enviar_verificacion(nueva_cuenta_id, data.correo)
 
         return {"success": True, "mensaje": "Empleado registrado correctamente. Se le envio un correo de activacion de cuenta."}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -10584,12 +10679,13 @@ def editar_empleado(persona_id_param: int, data: EmpleadoRequest, payload: dict 
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
-# ── BUSCAR EMPLEADOS ──────────────────────────────────────────
+# ── BUSCAR EMPLEADOS ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ──────────────────────────────────────────
 @app.get("/buscar-empleados")
 def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depends(verificar_token)):
     try:
-        conn = get_connection()
-        cursor = conn.cursor()
+        verificar_rol(payload, ["admin"])
+        conn = get_connection() #Canal abierto hacía Supabase
+        cursor = conn.cursor() # cursor es el objeto de psycopg2 que debe enviar una consulta por ese canal y recibir la respuesta.
         base_query = """
             SELECT p.persona_id, p.rut,
                    p.primer_nombre, p.segundo_nombre,
@@ -10600,7 +10696,8 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
                    p.correo_institucional,
                    t.meses_cotizados_previos, t.discapacidad,
                    c.tipo_contrato, c.sueldo_base, c.fecha_vencimiento,
-                   ca.rol, c.jornada_semanal_horas, c.contrato_id, t.trabajador_id, c.turno
+                   ca.rol, c.jornada_semanal_horas, c.contrato_id, t.trabajador_id, c.turno,
+                   (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
             FROM persona p
             JOIN trabajador t ON t.persona_id = p.persona_id
             JOIN cuenta_acceso ca ON ca.persona_id = p.persona_id
@@ -10608,7 +10705,8 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
             WHERE p.activo = TRUE
         """
         if rut:
-            cursor.execute(base_query + " AND p.rut = %s", (rut,))
+            cursor.execute(base_query + " AND UPPER(REPLACE(p.rut, '.', '')) = %s", (_rut_sin_puntos(rut),))
+            #Toma el sql y los envia por la conexion a postgreSQL
         elif apellido:
             if len(apellido) < 3:
                 return {"success": False, "mensaje": "Minimo 3 caracteres para buscar por apellido"}
@@ -10617,7 +10715,7 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
         else:
             return {"success": False, "mensaje": "Debes ingresar un apellido o RUT"}
 
-        rows = cursor.fetchall()
+        rows = cursor.fetchall() #trae del cursor las filas que PostgreSQL devolvió.
         cursor.close(); conn.close()
         empleados = []
         for r in rows:
@@ -10635,6 +10733,7 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
                 "tipo_salud":       r[11] or "",
                 "correo":           r[12] or "",
                 "meses_cotizados_previos": r[13] or 0,
+                "fecha_presentacion_certificado": r[23].isoformat() if r[23] else None,
                 "discapacidad":     r[14] or "",
                 "tipo_contrato":    r[15] or "",
                 "sueldo_base":      r[16] or 0,
@@ -10650,7 +10749,7 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
                 "turno":            r[22] if r[22] in TURNOS_ASIGNABLES else TURNO_POR_DEFECTO,
                 "turno_horario":    _describir_turno(r[22] if r[22] in TURNOS_ASIGNABLES else TURNO_POR_DEFECTO)["horario"],
             })
-        return {"success": True, "empleados": empleados}
+        return {"success": True, "empleados": empleados} # Devolver resultado en pantalla
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -10810,7 +10909,49 @@ def actualizar_cotizaciones(persona_id_param: int, data: CotizacionesRequest, pa
         )
         previo = cursor.fetchone()
 
+        # Fecha de presentacion del certificado AFP (define desde que
+        # aniversario se devengan los dias progresivos). Sin meses
+        # previos no hay certificado, asi que no se guarda fecha.
+        fecha_cert_nueva = None
+        if data.meses_cotizados_previos > 0 and data.fecha_presentacion_certificado:
+            try:
+                fecha_cert_nueva = dt.datetime.strptime(data.fecha_presentacion_certificado, "%Y-%m-%d").date()
+            except ValueError:
+                cursor.close(); conn.close()
+                return {"success": False, "mensaje": "Fecha de presentacion del certificado invalida"}
+            if fecha_cert_nueva > dt.date.today():
+                cursor.close(); conn.close()
+                return {"success": False, "mensaje": "La fecha de presentacion del certificado no puede ser futura"}
+
         cursor.execute("UPDATE trabajador SET meses_cotizados_previos = %s WHERE persona_id = %s", (data.meses_cotizados_previos, persona_id_param))
+
+        # La fecha vive en la tabla cotizaciones_previas (una fila vigente
+        # por trabajador: la mas reciente). Se actualiza o se crea.
+        fecha_cert_antes = None
+        if previo:
+            cursor.execute(
+                "SELECT cotiz_id, fecha_presentacion_certificado FROM cotizaciones_previas WHERE trabajador_id = %s ORDER BY cotiz_id DESC LIMIT 1",
+                (previo[0],)
+            )
+            fila_cot = cursor.fetchone()
+            cursor.execute("SELECT administrador_id FROM administrador WHERE persona_id = %s", (get_persona_id(payload),))
+            adm = cursor.fetchone()
+            admin_id_cot = adm[0] if adm else None
+            if fila_cot:
+                fecha_cert_antes = fila_cot[1]
+                cursor.execute(
+                    """UPDATE cotizaciones_previas
+                       SET meses_cotizados_previos = %s, fecha_presentacion_certificado = %s, administrador_id = %s
+                       WHERE cotiz_id = %s""",
+                    (data.meses_cotizados_previos, fecha_cert_nueva, admin_id_cot, fila_cot[0])
+                )
+            elif data.meses_cotizados_previos > 0:
+                cursor.execute(
+                    """INSERT INTO cotizaciones_previas
+                       (trabajador_id, meses_cotizados_previos, fecha_presentacion_certificado, administrador_id)
+                       VALUES (%s, %s, %s, %s)""",
+                    (previo[0], data.meses_cotizados_previos, fecha_cert_nueva, admin_id_cot)
+                )
         # El motor de calculo (calcular_afp_salud) lee tipo_afp desde
         # 'contrato', pero la ficha del empleado MUESTRA el valor desde
         # 'persona' -- antes solo se actualizaba 'persona' (asi que el
@@ -10827,6 +10968,16 @@ def actualizar_cotizaciones(persona_id_param: int, data: CotizacionesRequest, pa
 
         if previo:
             trabajador_id_cot, meses_previos_antes, afp_antes = previo
+            if fecha_cert_antes != fecha_cert_nueva:
+                registrar_auditoria(
+                    cursor, payload,
+                    modulo="Remuneraciones - Cotizaciones", tabla="cotizaciones_previas",
+                    registro_id=trabajador_id_cot, operacion="UPDATE",
+                    campo="fecha_presentacion_certificado",
+                    valor_anterior=str(fecha_cert_antes) if fecha_cert_antes else None,
+                    valor_nuevo=str(fecha_cert_nueva) if fecha_cert_nueva else None,
+                    trabajador_id=trabajador_id_cot,
+                )
             if (meses_previos_antes or 0) != data.meses_cotizados_previos:
                 registrar_auditoria(
                     cursor, payload,
@@ -10855,6 +11006,7 @@ def actualizar_cotizaciones(persona_id_param: int, data: CotizacionesRequest, pa
 @app.post("/empleados/{persona_id_param}/certificado-afp")
 async def subir_certificado_afp(persona_id_param: int, certificado: UploadFile = File(...), payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         nombre_archivo = (certificado.filename or "").strip().lower()
         if not nombre_archivo.endswith(".pdf"):
             return {"success": False, "mensaje": "El archivo debe estar en formato PDF"}
@@ -10870,9 +11022,14 @@ async def subir_certificado_afp(persona_id_param: int, certificado: UploadFile =
         cursor.execute("SELECT trabajador_id FROM trabajador WHERE persona_id = %s", (persona_id_param,))
         t = cursor.fetchone()
         if not t:
+            cursor.close(); conn.close()
             return {"success": False, "mensaje": "Trabajador no encontrado"}
         cursor.execute("SELECT administrador_id FROM administrador WHERE persona_id = %s", (persona_id_admin,))
         a = cursor.fetchone()
+        # Nombre del certificado vigente (si existe) para dejar constancia
+        # en la auditoria de que fue reemplazado.
+        cursor.execute("SELECT nombre_archivo FROM certificados_afp WHERE trabajador_id = %s", (t[0],))
+        previo = cursor.fetchone()
         cursor.execute(
             """INSERT INTO certificados_afp (trabajador_id, nombre_archivo, archivo_pdf, tamano_bytes, subido_por)
                VALUES (%s, %s, %s, %s, %s)
@@ -10884,8 +11041,83 @@ async def subir_certificado_afp(persona_id_param: int, certificado: UploadFile =
                    fecha_subida = NOW()""",
             (t[0], certificado.filename, contenido, len(contenido), a[0] if a else None)
         )
+        registrar_auditoria(
+            cursor, payload,
+            modulo="Remuneraciones - Cotizaciones", tabla="certificados_afp",
+            registro_id=t[0], operacion="UPDATE" if previo else "INSERT",
+            campo="certificado_afp",
+            valor_anterior=previo[0] if previo else None,
+            valor_nuevo=certificado.filename,
+            trabajador_id=t[0],
+        )
         conn.commit(); cursor.close(); conn.close()
         return {"success": True, "mensaje": "Certificado guardado correctamente"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+
+@app.get("/empleados/{persona_id_param}/certificado-afp")
+def datos_certificado_afp(persona_id_param: int, payload: dict = Depends(verificar_token)):
+    """Datos (sin el archivo) del certificado AFP vigente del trabajador."""
+    try:
+        verificar_rol(payload, ["admin"])
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT c.nombre_archivo, c.tamano_bytes, c.fecha_subida,
+                      TRIM(COALESCE(pa.primer_nombre, '') || ' ' || COALESCE(pa.apellido_paterno, ''))
+               FROM certificados_afp c
+               JOIN trabajador t ON t.trabajador_id = c.trabajador_id
+               LEFT JOIN administrador ad ON ad.administrador_id = c.subido_por
+               LEFT JOIN persona pa ON pa.persona_id = ad.persona_id
+               WHERE t.persona_id = %s""",
+            (persona_id_param,)
+        )
+        r = cursor.fetchone()
+        cursor.close(); conn.close()
+        if not r:
+            return {"success": True, "existe": False}
+        return {
+            "success": True,
+            "existe": True,
+            "nombre_archivo": r[0],
+            "tamano_bytes": r[1],
+            "fecha_subida": r[2].isoformat() if r[2] else None,
+            "subido_por": r[3] or "—",
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+
+@app.get("/empleados/{persona_id_param}/certificado-afp/archivo")
+def archivo_certificado_afp(persona_id_param: int, payload: dict = Depends(verificar_token)):
+    """Devuelve el PDF del certificado AFP vigente (para ver o descargar)."""
+    try:
+        verificar_rol(payload, ["admin"])
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT c.archivo_pdf
+               FROM certificados_afp c
+               JOIN trabajador t ON t.trabajador_id = c.trabajador_id
+               WHERE t.persona_id = %s""",
+            (persona_id_param,)
+        )
+        r = cursor.fetchone()
+        cursor.close(); conn.close()
+        if not r or not r[0]:
+            return {"success": False, "mensaje": "El trabajador no tiene certificado AFP cargado"}
+        return Response(
+            content=bytes(r[0]),
+            media_type="application/pdf",
+            headers={"Content-Disposition": 'inline; filename="certificado_afp.pdf"'}
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11360,6 +11592,7 @@ def vacaciones_area(estado: str = None, fecha_desde: str = None, fecha_hasta: st
 @app.put("/actualizar-vacaciones-progresivas")
 def actualizar_vacaciones(data: ActualizarVacacionesRequest, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         persona_id = get_persona_id(payload)
         conn = get_connection()
         cursor = conn.cursor()
@@ -11370,6 +11603,8 @@ def actualizar_vacaciones(data: ActualizarVacacionesRequest, payload: dict = Dep
         )
         conn.commit(); cursor.close(); conn.close()
         return {"success": True, "mensaje": "Saldo actualizado correctamente"}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11377,6 +11612,7 @@ def actualizar_vacaciones(data: ActualizarVacacionesRequest, payload: dict = Dep
 @app.put("/empleados/{persona_id_param}/rol")
 def cambiar_rol(persona_id_param: int, data: RolRequest, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         if data.rol not in ['usuario', 'jefe']:
             return {"success": False, "mensaje": "Rol invalido. Solo se permite: usuario, jefe"}
 
@@ -11430,6 +11666,8 @@ def cambiar_rol(persona_id_param: int, data: RolRequest, payload: dict = Depends
 
         conn.commit(); cursor.close(); conn.close()
         return {"success": True, "mensaje": f"Rol actualizado a '{data.rol}' correctamente"}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11493,7 +11731,8 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
                 c.sueldo_base,
                 sv.dias_vendidos,
                 sv.ultimo_incremento_anual,
-                sv.saldo_id
+                sv.saldo_id,
+                (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
                FROM persona p
                JOIN trabajador t ON t.persona_id = p.persona_id
                JOIN saldo_vacaciones sv ON sv.trabajador_id = t.trabajador_id
@@ -11511,7 +11750,7 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
         (nombre, fecha_ingreso, meses_previos, dias_acumulados,
          dias_utilizados, dias_disponibles, dias_progresivos,
          ultima_actualizacion, sueldo_base, dias_vendidos,
-         ultimo_incremento_anual, saldo_id) = r
+         ultimo_incremento_anual, saldo_id, fecha_cert_prog) = r
 
         # ── CALCULO DE DIAS ACUMULADOS: SIEMPRE EN VIVO ───────
         # FIX: antes existia un mecanismo que sumaba +15 "a mano" al
@@ -11588,7 +11827,7 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
         dias_vendidos_int = int(dias_vendidos or 0)
 
         if fecha_ingreso:
-            prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_limitados)
+            prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_limitados, fecha_cert_prog)
             dias_prog_calculados  = prog["dias_prog_calculados"]
             cumple_progresivos    = prog["cumple_progresivos"]
             meses_faltantes       = prog["meses_faltantes"]
@@ -11660,15 +11899,80 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
 @app.get("/admin/cuentas-pendientes")
 def get_cuentas_pendientes(payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
         conn = get_connection()
         cursor = conn.cursor()
+        if MODO_ACTIVACION_CUENTA == "manual":
+            _purgar_solicitudes_vencidas(cursor)
+            conn.commit()
+            # Nunca se devuelve el codigo: el administrador debe recibirlo
+            # del trabajador y escribirlo; el servidor solo lo compara.
+            cursor.execute(
+                """SELECT ca.cuenta_id, ca.correo_institucional, ca.rol,
+                          (ca.fecha_solicitud AT TIME ZONE 'UTC') AT TIME ZONE 'America/Santiago',
+                          (ca.persona_id IS NOT NULL)
+                   FROM cuenta_acceso ca
+                   WHERE ca.estado_cuenta = 'pendiente'
+                   ORDER BY ca.fecha_solicitud DESC"""
+            )
+            rows = cursor.fetchall()
+            cursor.close(); conn.close()
+            return {
+                "success": True,
+                "requiere_codigo": True,
+                "cuentas": [
+                    {
+                        "cuenta_id": r[0], "correo": r[1], "rol": r[2],
+                        "fecha_solicitud": r[3].strftime("%d/%m/%Y %H:%M") if r[3] else "—",
+                        "datos_completos": bool(r[4]),
+                    } for r in rows
+                ],
+            }
         cursor.execute(
             """SELECT cuenta_id, correo_institucional, rol FROM cuenta_acceso
                WHERE persona_id IS NULL ORDER BY cuenta_id DESC"""
         )
         rows = cursor.fetchall()
         cursor.close(); conn.close()
-        return {"success": True, "cuentas": [{"cuenta_id": r[0], "correo": r[1], "rol": r[2]} for r in rows]}
+        return {"success": True, "requiere_codigo": False,
+                "cuentas": [{"cuenta_id": r[0], "correo": r[1], "rol": r[2], "fecha_solicitud": "—", "datos_completos": False} for r in rows]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+# ── ELIMINAR SOLICITUD DE CUENTA ───────────────────────────────
+@app.post("/admin/rechazar-cuenta")
+def rechazar_cuenta(data: RechazarCuentaRequest, payload: dict = Depends(verificar_token)):
+    try:
+        verificar_rol(payload, ["admin"])
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT correo_institucional, estado_cuenta FROM cuenta_acceso WHERE cuenta_id = %s",
+            (data.cuenta_id,)
+        )
+        cuenta = cursor.fetchone()
+        if not cuenta:
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "La solicitud ya no existe"}
+        if cuenta[1] != "pendiente":
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "Solo se pueden eliminar solicitudes pendientes"}
+
+        registrar_auditoria(
+            cursor, payload,
+            modulo="Cuentas de acceso", tabla="cuenta_acceso", registro_id=data.cuenta_id,
+            operacion="ELIMINAR", campo="solicitud_cuenta",
+            valor_anterior=f"Solicitud pendiente de {cuenta[0]}",
+            valor_nuevo="Solicitud eliminada por el administrador",
+        )
+        cursor.execute("DELETE FROM verificacion_cuenta WHERE cuenta_id = %s", (data.cuenta_id,))
+        cursor.execute("DELETE FROM cuenta_acceso WHERE cuenta_id = %s", (data.cuenta_id,))
+        conn.commit(); cursor.close(); conn.close()
+        return {"success": True, "mensaje": "Solicitud eliminada. El correo quedó libre para registrarse nuevamente."}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11676,6 +11980,11 @@ def get_cuentas_pendientes(payload: dict = Depends(verificar_token)):
 @app.post("/admin/completar-cuenta")
 def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verificar_token)):
     try:
+        verificar_rol(payload, ["admin"])
+        rut_normalizado, error_rut = normalizar_y_validar_rut(data.rut)
+        if error_rut:
+            return {"success": False, "mensaje": error_rut}
+        data.rut = rut_normalizado
         # Resguardo: sueldo_base solo puede faltar si el contrato es
         # Honorario (sin sueldo fijo). Para cualquier otro tipo de
         # contrato sigue siendo obligatorio, aunque alguien llame a
@@ -11690,15 +11999,65 @@ def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verif
             if not data.tipo_salud:
                 return {"success": False, "mensaje": f"La institución de salud es obligatoria para contrato {data.tipo_contrato}"}
 
+        modo_manual = (MODO_ACTIVACION_CUENTA == "manual")
         conn = get_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT persona_id FROM persona WHERE rut = %s", (data.rut,))
-        if cursor.fetchone():
-            return {"success": False, "mensaje": "El RUT ya esta registrado"}
-        cursor.execute("SELECT correo_institucional FROM cuenta_acceso WHERE cuenta_id = %s", (data.cuenta_id,))
-        cuenta = cursor.fetchone()
-        if not cuenta:
+        cursor.execute(
+            f"""SELECT ca.correo_institucional, ca.estado_cuenta, ca.codigo_vinculacion, ca.persona_id,
+                      COALESCE({_SQL_SOLICITUD_VENCIDA}, FALSE)
+               FROM cuenta_acceso ca WHERE ca.cuenta_id = %s""",
+            (data.cuenta_id,)
+        )
+        cuenta_fila = cursor.fetchone()
+        if not cuenta_fila:
+            cursor.close(); conn.close()
             return {"success": False, "mensaje": "Cuenta no encontrada"}
+        cuenta = (cuenta_fila[0],)
+        _, estado_cuenta, codigo_guardado, persona_existente_id, vencida = cuenta_fila
+
+        if modo_manual:
+            if estado_cuenta != "pendiente":
+                cursor.close(); conn.close()
+                return {"success": False, "mensaje": "Esta solicitud ya no está pendiente"}
+            if vencida:
+                _purgar_solicitudes_vencidas(cursor)
+                conn.commit(); cursor.close(); conn.close()
+                return {"success": False, "mensaje": "La solicitud venció (más de 3 días). El trabajador debe registrarse nuevamente."}
+            codigo_ingresado = (data.codigo or "").strip()
+            if not re.fullmatch(r"\d{6}", codigo_ingresado):
+                cursor.close(); conn.close()
+                return {"success": False, "mensaje": "Ingresa el código de 6 dígitos que te entregó el trabajador"}
+            if not codigo_guardado or not secrets.compare_digest(codigo_ingresado, codigo_guardado):
+                cursor.close(); conn.close()
+                return {"success": False, "mensaje": "El código no coincide con el de la solicitud. Verifícalo con el trabajador."}
+
+        if modo_manual and persona_existente_id:
+            # La persona ya existia en el sistema (ficha creada antes):
+            # solo falta habilitar la cuenta, no hay datos que crear.
+            persona_id = persona_existente_id
+            cursor.execute(
+                """UPDATE cuenta_acceso
+                   SET estado_cuenta = 'activa', cuenta_verificada = TRUE, codigo_vinculacion = NULL
+                   WHERE cuenta_id = %s""",
+                (data.cuenta_id,)
+            )
+            registrar_auditoria(
+                cursor, payload,
+                modulo="Cuentas de acceso", tabla="cuenta_acceso", registro_id=data.cuenta_id,
+                operacion="APROBAR", campo="estado_cuenta",
+                valor_anterior="pendiente", valor_nuevo="activa",
+                persona_id_trabajador=persona_id,
+            )
+            conn.commit(); cursor.close(); conn.close()
+            return {"success": True, "mensaje": "Cuenta habilitada correctamente"}
+
+        cursor.execute(
+            "SELECT persona_id FROM persona WHERE UPPER(REPLACE(rut, '.', '')) = %s",
+            (_rut_sin_puntos(data.rut),)
+        )
+        if cursor.fetchone():
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "El RUT ya esta registrado"}
 
         cursor.execute(
             """INSERT INTO persona
@@ -11714,7 +12073,22 @@ def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verif
              data.afp, data.tipo_salud)
         )
         persona_id = cursor.fetchone()[0]
-        cursor.execute("UPDATE cuenta_acceso SET persona_id = %s WHERE cuenta_id = %s", (persona_id, data.cuenta_id))
+        if modo_manual:
+            cursor.execute(
+                """UPDATE cuenta_acceso
+                   SET persona_id = %s, estado_cuenta = 'activa', cuenta_verificada = TRUE, codigo_vinculacion = NULL
+                   WHERE cuenta_id = %s""",
+                (persona_id, data.cuenta_id)
+            )
+            registrar_auditoria(
+                cursor, payload,
+                modulo="Cuentas de acceso", tabla="cuenta_acceso", registro_id=data.cuenta_id,
+                operacion="APROBAR", campo="estado_cuenta",
+                valor_anterior="pendiente", valor_nuevo="activa",
+                persona_id_trabajador=persona_id,
+            )
+        else:
+            cursor.execute("UPDATE cuenta_acceso SET persona_id = %s WHERE cuenta_id = %s", (persona_id, data.cuenta_id))
         cursor.execute(
             """INSERT INTO trabajador (persona_id, departamento_id, meses_cotizados_previos)
                VALUES (%s, (SELECT departamento_id FROM departamento WHERE codigo='SC' LIMIT 1), 0)
@@ -11730,6 +12104,8 @@ def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verif
         cursor.execute("INSERT INTO saldo_vacaciones (trabajador_id, dias_disponibles, dias_progresivos) VALUES (%s, 15, 0)", (trabajador_id,))
         conn.commit(); cursor.close(); conn.close()
         return {"success": True, "mensaje": "Datos completados correctamente"}
+    except HTTPException:
+        raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11844,7 +12220,8 @@ def solicitar_compensacion(body: SolicitudCompensacion, payload: dict = Depends(
 
         cursor.execute(
             """SELECT t.trabajador_id, sv.dias_progresivos,
-                      t.meses_cotizados_previos, p.fecha_ingreso, c.sueldo_base
+                      t.meses_cotizados_previos, p.fecha_ingreso, c.sueldo_base,
+                      (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
                FROM trabajador t
                JOIN saldo_vacaciones sv ON sv.trabajador_id = t.trabajador_id
                JOIN persona p ON p.persona_id = t.persona_id
@@ -11857,7 +12234,7 @@ def solicitar_compensacion(body: SolicitudCompensacion, payload: dict = Depends(
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "No se encontro informacion del trabajador"}
 
-        trabajador_id, dias_progresivos_bd, meses_previos, fecha_ingreso, sueldo_base = r
+        trabajador_id, dias_progresivos_bd, meses_previos, fecha_ingreso, sueldo_base, fecha_cert_prog = r
 
         if not sueldo_base or float(sueldo_base) <= 0:
             cursor.close(); conn.close()
@@ -11866,7 +12243,7 @@ def solicitar_compensacion(body: SolicitudCompensacion, payload: dict = Depends(
         meses_previos_lim = min(int(meses_previos or 0), 120)
 
         if fecha_ingreso:
-            prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_lim)
+            prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_lim, fecha_cert_prog)
             dias_prog_calculados = prog["dias_prog_calculados"]
         else:
             dias_prog_calculados = 0
