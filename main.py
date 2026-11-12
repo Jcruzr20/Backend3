@@ -93,18 +93,18 @@ oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 # siguiente que la necesite.
 _connection_pool = None
 
-
-def _crear_pool_conexiones(): #-------------------------------Creacion del pool - datos de conexion------
-    global _connection_pool
-    _connection_pool = pool.ThreadedConnectionPool(
-        minconn=2,
-        maxconn=15,
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        sslmode='require'
+###########################################################################################################POOL##########
+def _crear_pool_conexiones():  # Crea el pool de conexiones (se llama una sola vez)
+    global _connection_pool ## Usa la variable global del pool, no una local de la función
+    _connection_pool = pool.ThreadedConnectionPool( # Pool seguro para varias peticiones al mismo tiempo
+        minconn=2,   # Abre 2 conexiones desde el inicio y siempre las mantiene
+        maxconn=15,   # Máximo de conexiones abiertas a la vez; la 16ª falla
+        host=os.getenv("DB_HOST"),   # Servidor de la base (se lee del archivo .env)
+        port=os.getenv("DB_PORT"),  # Puerto de conexión 
+        dbname=os.getenv("DB_NAME"),   # Nombre de la base de datos
+        user=os.getenv("DB_USER"), # Usuario con el que se entra a la base
+        password=os.getenv("DB_PASSWORD"),     # Contraseña (nunca se escribe en el código)
+        sslmode='require'      # Obliga a que la conexión sea cifrada (SSL)
     )
 
 
@@ -136,7 +136,7 @@ class _ConexionDelPool:
         return getattr(self._conexion_real, nombre)
 
 
-def get_connection():   #---------------------------------Conexion de pool
+def get_connection():
     global _connection_pool
     if _connection_pool is None:
         _crear_pool_conexiones()
@@ -448,13 +448,13 @@ def verificar_contrasena(contrasena_plana: str, contrasena_hash: str) -> bool:
 def encriptar_contrasena(contrasena: str) -> str:
     return pwd_context.hash(contrasena[:72])
 
-def crear_token(data: dict) -> str:
-    datos = data.copy()
+def crear_token(data: dict) -> str: # AQUI SE FABRICA DE VERDAD EL PASE D TOKEN ####################################################################################################
+    datos = data.copy() # Lo fabrica, le pone la duracion, vencimiento y firma del servidor
     expiracion = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     datos.update({"exp": expiracion})
     return jwt.encode(datos, SECRET_KEY, algorithm=ALGORITHM)
 
-def verificar_token(token: str = Depends(oauth2_scheme)):  #────────────────────────────────────────── VERIFICAR TOKEN──────────────────────────────────────────
+def verificar_token(token: str = Depends(oauth2_scheme)):
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         correo = payload.get("sub")
@@ -630,7 +630,7 @@ def ver_log_errores_tecnicos(nivel: str = None, payload: dict = Depends(verifica
         return {"success": False, "mensaje": f"Error al consultar el log: {e}"}
 
 
-def verificar_rol(payload: dict, roles_permitidos: list): #────────────────────────────────────────── VERIFICAR rol──────────────────────────────────────────
+def verificar_rol(payload: dict, roles_permitidos: list):
     rol = payload.get("rol", "")
     if rol not in roles_permitidos:
         raise HTTPException(status_code=403, detail="No tienes permiso para esta accion")
@@ -1075,7 +1075,7 @@ class CalculoProporcionalRequest(BaseModel):
     fecha_referencia: str | None = None  # 'YYYY-MM-DD' — solo para 'Egreso' (ultimo dia trabajado)
 
 
-# ── CALCULO DIAS PROGRESIVOS (Art. 68) — INTERPRETACION B ────
+# ── CALCULO DIAS PROGRESIVOS (Art. 68) 
 def calcular_dias_progresivos(fecha_ingreso, meses_previos: int, fecha_presentacion_certificado=None) -> dict:
     """
     Algoritmo Art. 68 Codigo del Trabajo Chile - Interpretacion B.
@@ -1099,14 +1099,20 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int, fecha_presentac
     aplica ninguna restriccion.
     """
     hoy = dt.date.today()
-    meses_previos_lim = min(int(meses_previos or 0), 120)
-
+    #Toma la fecha del día en que se está consultando.
+    #Por eso el cálculo se hace «cada vez que el USUARIO consulta su balance»: el resultado depende de la fecha de hoy.
+    meses_previos_lim = min(int(meses_previos or 0), 120) ##############################################Validacion de cotizaciones previas
+    #PASO 8, tomar las cotizaciones previas con maximo de 120 
     meses_faltantes_10anios = max(120 - meses_previos_lim, 0)
     meses_hasta_beneficio = meses_faltantes_10anios + 36
+    #Al valor anterior se le suman +36 que serian 3 años desde ese momento 
 
     fecha_inicio_ben = fecha_ingreso + relativedelta(months=meses_hasta_beneficio)
+    #relativedelta es una herramienta que suma meses a una fecha.
+    #quí toma la fecha de ingreso y le suma esos meses. fecha de ingreso + (120 − meses previos) meses + 36 meses.
+    #Para obtener la fecha real en la que se obtiene el beneficio
 
-    if hoy < fecha_inicio_ben:
+    if hoy < fecha_inicio_ben:# ¿hoy es anterior a la fecha de inicio del beneficio?
         return {
             "dias_prog_calculados":   0,
             "fecha_inicio_beneficio": fecha_inicio_ben,
@@ -1121,37 +1127,42 @@ def calcular_dias_progresivos(fecha_ingreso, meses_previos: int, fecha_presentac
     if isinstance(fecha_cert, dt.datetime):
         fecha_cert = fecha_cert.date()
 
-    total_acumulado = 0
+    total_acumulado = 0 #campo donde se van sumando los dias que parte en 0 
     sin_devengar = 0
     ano_iter = fecha_inicio_ben.year
+    #es el año en el que se esta revisando, 
+    #parte en el año de la fecha de inicio del beneficio y sube uno en cada vuelta - aniversario
 
     while True:
         try:
             fecha_ese_ano = dt.date(ano_iter, fecha_inicio_ben.month, fecha_inicio_ben.day)
+            #Establece la fecha del aniversario
         except ValueError:
             fecha_ese_ano = dt.date(ano_iter, fecha_inicio_ben.month, 28)
-
-        if fecha_ese_ano > hoy:
+        #Si el aniversario es posterior, corta el ciclo y no suma nada
+        if fecha_ese_ano > hoy:  #si el aniversario ya llegó entonces continua 
             break
-
+        #Cuantos años han pasado desde la activacion del beneficio, aplicacion del 1 1 1 2 2 2
         anos_transcurridos = relativedelta(fecha_ese_ano, fecha_inicio_ben).years
         nivel_ese_ano = (anos_transcurridos // 3) + 1
+        #si hay certificado y este aniversario es anterior a la fecha en que se presentó, el día se pierde (se anota en sin_devengar); si no, se suma normalmente».
         if fecha_cert is not None and fecha_ese_ano < fecha_cert:
-            sin_devengar += 1   # certificado aun no presentado: dia perdido
+            sin_devengar += 1   # certificado aun no presentado: dia perdido 
+            #si hay certificado y este aniversario es anterior a la fecha en que se presentó, el día se pierde
         else:
             total_acumulado += nivel_ese_ano
         ano_iter += 1
 
-    anos_completos = relativedelta(hoy, fecha_inicio_ben).years
-
+    anos_completos = relativedelta(hoy, fecha_inicio_ben).years 
+    #Calcula cuantos años cumplidos lleva el benficio a la fecha de hoy
     return {
         "dias_prog_calculados":   total_acumulado,
         "fecha_inicio_beneficio": fecha_inicio_ben,
         "anos_desde_inicio":      anos_completos,
         "cumple_progresivos":     True,
         "meses_faltantes":        0,
-        "aniversarios_sin_devengar": sin_devengar,
-    }
+        "aniversarios_sin_devengar": sin_devengar, #dias perdidos
+    } #Paquete de respuesta para el endpoint 
 
 # ── HELPER: SALDO NORMAL REAL DISPONIBLE ─────────────────────
 def calcular_saldo_normal_disponible(fecha_ingreso, meses_previos, dias_acumulados, dias_utilizados) -> int:
@@ -1321,7 +1332,7 @@ def login(data: LoginRequest):
                 }
             return {"success": False, "mensaje": "Tu solicitud de cuenta fue rechazada. Contacta al administrador."}
 
-        token = crear_token({
+        token = crear_token({ #AQUI SE PIDE LA CREACION DEL PASE DE TOKEN E INDICA QUE DATOS VA A LLEVAR #############################################################################################################################################
             "sub": data.correo,
             "cuenta_id": int(cuenta_id),
             "persona_id": int(persona_id),
@@ -1648,6 +1659,8 @@ def solicitar_vacaciones(data: SolicitudVacacionesRequest, payload: dict = Depen
     try:
         if data.tipo_dias not in ('normal', 'progresivo'):
             return {"success": False, "mensaje": "tipo_dias invalido"}
+        if data.dias_habiles < 1:
+            return {"success": False, "mensaje": "El periodo seleccionado no contiene dias habiles"}
 
         persona_id = get_persona_id(payload)
         conn = get_connection()
@@ -1658,13 +1671,28 @@ def solicitar_vacaciones(data: SolicitudVacacionesRequest, payload: dict = Depen
             return {"success": False, "mensaje": "Trabajador no encontrado"}
         trabajador_id = t[0]
 
+        # El saldo se calcula EN VIVO con la misma formula que
+        # /mi-balance-vacaciones (la columna saldo_vacaciones.dias_disponibles
+        # es legacy y no refleja el saldo real que ve el trabajador).
         cursor.execute(
-            "SELECT dias_disponibles, dias_progresivos FROM saldo_vacaciones WHERE trabajador_id = %s",
+            """SELECT p.fecha_ingreso, t.meses_cotizados_previos,
+                      sv.dias_utilizados, sv.dias_vendidos,
+                      (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp
+                        WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
+               FROM trabajador t
+               JOIN persona p ON p.persona_id = t.persona_id
+               LEFT JOIN saldo_vacaciones sv ON sv.trabajador_id = t.trabajador_id
+               WHERE t.trabajador_id = %s""",
             (trabajador_id,)
         )
-        saldo = cursor.fetchone()
-        dias_normales_disp = (saldo[0] if saldo else 15) or 15
-        dias_prog_disp = (saldo[1] if saldo else 0) or 0
+        fi, meses_prev, dias_util, dias_vend, fecha_cert = cursor.fetchone()
+        meses_prev_lim = min(meses_prev or 0, 120)
+        dias_normales_disp = calcular_saldo_normal_disponible(fi, meses_prev, 0, dias_util)
+        if fi:
+            prog = calcular_dias_progresivos(fi, meses_prev_lim, fecha_cert)
+            dias_prog_disp = max(0, prog["dias_prog_calculados"] - int(dias_vend or 0))
+        else:
+            dias_prog_disp = 0
 
         if data.tipo_dias == 'normal' and data.dias_habiles > dias_normales_disp:
             cursor.close(); conn.close()
@@ -5105,9 +5133,9 @@ def listar_valor_uf(payload: dict = Depends(verificar_token)):
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
 
-# ══════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 # LIQUIDACION HONORARIOS
-# ══════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════
 
 @app.post("/admin/config-retencion-honorario")
 def registrar_retencion_honorario(data: RetencionHonorarioRequest, payload: dict = Depends(verificar_token)):
@@ -5179,7 +5207,7 @@ def listar_retencion_honorario(payload: dict = Depends(verificar_token)):
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
 
-@app.post("/admin/liquidacion-honorario") #______________________________________Liquidacion Honorario_______________________________________________________
+@app.post("/admin/liquidacion-honorario") #DATA plantilla que se usara para traer el mensaje
 def calcular_liquidacion_honorario(data: LiquidacionHonorarioRequest, payload: dict = Depends(verificar_token)):
     """
     Honorario Líquido = Honorario Bruto - (Honorario Bruto x % de
@@ -10030,7 +10058,7 @@ def generar_codigo_verificacion(cursor) -> str:
     raise Exception("No se pudo generar un codigo de verificacion unico, intenta de nuevo")
 
 
-def _generar_codigo_verificacion_documento(cursor) -> str:
+def _generar_codigo_verificacion_documento(cursor) -> str: ##############################################cODIGO DE LIQUIDACION#################################################
     """
     Igual que generar_codigo_verificacion, pero verifica unicidad
     contra Documento.codigo_verificacion (la tabla donde se guardan
@@ -10041,6 +10069,7 @@ def _generar_codigo_verificacion_documento(cursor) -> str:
     for _ in range(10):
         codigo = ''.join(secrets.choice(alfabeto) for _ in range(12))
         cursor.execute("SELECT 1 FROM documento WHERE codigo_verificacion = %s", (codigo,))
+        #El select 1 comprueba que ningun otro registro use el codigo generado al azar 
         if not cursor.fetchone():
             return codigo
     raise Exception("No se pudo generar un codigo de verificacion unico, intenta de nuevo")
@@ -10257,20 +10286,22 @@ def descargar_mi_documento(documento_id: int, payload: dict = Depends(verificar_
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
 
-@app.post("/subir-liquidaciones")
+@app.post("/subir-liquidaciones") ####################################################### SUBIR LIQUIDACIONES CARGA MASIVA ############################
 async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = Depends(verificar_token)):
+#app post indica que responde a peticiones POST en esa direccion, y async espera la lectura del archivo 
+# el archivo archivo: UploadFile = File, recibe el zip desde el casillero llamado archivo
     try:
         verificar_rol(payload, ["admin"])
-        import time as _time
-        inicio = _time.monotonic()
+        import time as _time #Se establece la hora de inicio y se fija el limite de 60 segundos
+        inicio = _time.monotonic()#regla del requisito: los archivos que no alcancen a procesarse se informan en el reporte.
         TIEMPO_MAXIMO_SEGUNDOS = 60
 
-        persona_id = get_persona_id(payload)
-        if not archivo.filename.endswith('.zip'):
+        persona_id = get_persona_id(payload)#Segunda revision de seguridad de la extension .zip
+        if not archivo.filename.endswith('.zip'):#archivofilename es el nombre real del zip que viajo en filename
             return {"success": False, "mensaje": "El archivo debe ser .zip"}
-
+        #lee el contenido y carga todo el zip en memoria
         contenido_zip = await archivo.read()
-
+        #Abajo se encarga de revisa todo el contenido, se separan los archivos del zip, los que terminan en.pdf y los que no
         with zipfile.ZipFile(io.BytesIO(contenido_zip)) as zf:
             procesados = []
             errores    = []
@@ -10278,7 +10309,7 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
             archivos   = [f for f in zf.namelist() if f.endswith('.pdf')]
             todos_archivos = [f for f in zf.namelist() if not f.endswith('/') and '__MACOSX' not in f]
             no_pdf = [f for f in todos_archivos if not f.lower().endswith('.pdf')]
-
+            #Con el zipfileZipfile revisa si está dañado «El archivo ZIP es invalido».
             if no_pdf:
                 for archivo_invalido in no_pdf:
                     nombre_solo = archivo_invalido.split('/')[-1].split('\\')[-1]
@@ -10288,21 +10319,26 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                 return {"success": False, "mensaje": f"El ZIP contiene {len(archivos)} PDFs. Maximo permitido: 50"}
 
             conn = get_connection()
-            cursor = conn.cursor()
+            cursor = conn.cursor()#Aqui sirve para consultar el administrador id
+            #El token de la pantalla trae el persona_id pero aqui necesitamos saber el de admin para la auditoria 
             cursor.execute("SELECT administrador_id FROM administrador WHERE persona_id = %s", (persona_id,))
             admin = cursor.fetchone()
             administrador_id = admin[0] if admin else None
 
-            for nombre_pdf in archivos:
+            for nombre_pdf in archivos:#Toma los PDF de la lista uno por uno y repite lo siguiente para cada uno
                 nombre_solo = nombre_pdf.split('/')[-1].split('\\')[-1]
 
                 # #14: si ya se supero el tiempo maximo permitido para
                 # la carga masiva, se detiene y se informa cuales
                 # archivos quedaron sin procesar.
+                #Antes de revisar cada PDF se mide cuánto tiempo pasó desde que se encendió el cronómetro 
+                #Si ya pasaron más de 60 segundos, ese PDF no se revisa, se anota en la lista no_procesados_por_tiempo 
+                # y se pasa al siguiente.
                 if _time.monotonic() - inicio > TIEMPO_MAXIMO_SEGUNDOS:
                     no_procesados_por_tiempo.append(nombre_solo)
                     continue
-
+                #Esta es la plantilla que debe cumplir el nombre de izquierda a derecha
+                #7 a 11 del rut, otro - , exactamente 6 digitos y terminar en pdf
                 patron = r'^([\d\.]{7,11}-[\dkK])-(\d{6})\.pdf$'
                 match = re.match(patron, nombre_solo)
 
@@ -10317,11 +10353,17 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                 if len(pdf_bytes) > 5 * 1024 * 1024:
                     errores.append(f"{nombre_solo}: El archivo excede el tamaño máximo permitido.")
                     continue
-
+                #revisa que el contenido sea realmente un PDF. 
+                # Si no lo es, se anota «el archivo PDF está dañado o no puede ser procesado» y se pasa al siguiente.
                 if not validar_pdf_estructuralmente(pdf_bytes):
                     errores.append(f"{nombre_solo}: el archivo PDF está dañado o no puede ser procesado")
                     continue
+                #Aqui se busca el trabajador_id de la persona cuyo rut es el nombre del pdf
+                # el JOIN sirve porque el RUT está en la tabla persona, 
+                # pero el identificador que necesitamos está en la tabla trabajado
 
+                #«Ejecuta esto: trae el trabajador_id de la tabla trabajador,
+                #  juntándola con la tabla persona en las filas donde ambas tengan el mismo persona_id.»
                 cursor.execute(
                     """SELECT t.trabajador_id FROM trabajador t
                        JOIN persona p ON p.persona_id = t.persona_id
@@ -10334,12 +10376,17 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                     continue
 
                 # ── Codigo de verificacion (12 caracteres, unico) ────
+                #Para averiguar si ese trabajador ya tiene una liquidación de ese mes guardada antes. 
+                # Si ya la tiene, hay un código de verificación existente
                 cursor.execute(
                     "SELECT codigo_verificacion FROM liquidaciones_pdf WHERE trabajador_id = %s AND periodo = %s",
                     (trabajador[0], periodo)
                 )
                 existente = cursor.fetchone()
                 codigo_verificacion = existente[0] if (existente and existente[0]) else generar_codigo_verificacion(cursor)
+                #Si existente tiene una fila y esa fila trae un código, usa ese código (existente[0]). Si no, genera uno nuevo.»
+                #Ya existía: se reutiliza el mismo código.
+                #Es nueva, o existía sin código: se llama a generar_codigo_verificacion(cursor).
 
                 cursor.execute(
                     """INSERT INTO liquidaciones_pdf
@@ -10352,9 +10399,18 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                            subido_por = EXCLUDED.subido_por,
                            fecha_subida = NOW()""",
                     (trabajador[0], periodo, nombre_solo, pdf_bytes, len(pdf_bytes), codigo_verificacion, administrador_id)
-                )
-                procesados.append(f"{nombre_solo} (codigo: {codigo_verificacion})")
+                ) #Mediante el ON CONFLICT si hay una fila con esa misma pareja trabajdor-periodo
+                #En ese caso, actualiza en vez de insertar
 
+                #Dentro del Set es lo que se actualiza
+                #archivo pdf, se reemplaza por el pdf nuevo, se actualiza el tamaño
+                #Si ya tiene codigo lo mantiene, sino se usa el nuevo
+                procesados.append(f"{nombre_solo} (codigo: {codigo_verificacion})")
+                #«Agrega a la lista procesados un texto con el nombre del PDF y su código de verificación.» 
+                # Por ejemplo: 12345678-K-202604.pdf (codigo: A7K2M9QX41ZB).
+                #Despues el programa vuelve al inicio del for (línea 10313) y toma el siguiente PDF del ZIP.
+
+            #Se confirman los cambios ; cierra el cursor ; devuelve la conexion 
             conn.commit(); cursor.close(); conn.close()
 
             if no_procesados_por_tiempo:
@@ -10362,12 +10418,14 @@ async def subir_liquidaciones(archivo: UploadFile = File(...), payload: dict = D
                     f"Se excedió el tiempo máximo de {TIEMPO_MAXIMO_SEGUNDOS} segundos. "
                     f"No se alcanzaron a procesar: {', '.join(no_procesados_por_tiempo)}"
                 )
+            #Solo si algún PDF quedó sin revisar por pasar los 60 segundos,
+            #se agrega a errores un mensaje con la lista de esos archivos
 
             return {
                 "success": True,
-                "procesados": len(procesados),
+                "procesados": len(procesados),#Cuenta cuantos elementos tiene cada lista
                 "errores": len(errores),
-                "detalle_procesados": procesados,
+                "detalle_procesados": procesados,#son las listas completas. Las de procesados traen el nombre y el código de verificación.
                 "detalle_errores": errores,
                 "mensaje": f"Se procesaron {len(procesados)} liquidaciones correctamente."
             }
@@ -10679,14 +10737,15 @@ def editar_empleado(persona_id_param: int, data: EmpleadoRequest, payload: dict 
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
-# ── BUSCAR EMPLEADOS ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ────────────────────────────────────────── ──────────────────────────────────────────
+# ── BUSCAR EMPLEADOS ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 @app.get("/buscar-empleados")
 def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depends(verificar_token)):
     try:
         verificar_rol(payload, ["admin"])
-        conn = get_connection() #Canal abierto hacía Supabase
-        cursor = conn.cursor() # cursor es el objeto de psycopg2 que debe enviar una consulta por ese canal y recibir la respuesta.
-        base_query = """
+        conn = get_connection() #Toma una conexion pool de la base de datos 
+        cursor = conn.cursor()# Crea el cursor, que es quien envia las consultas y recibe las respuestas por esta conexion
+        #el base query guarda la consulta SQl en esta variable, no la ejecuta, ya que eso se hace mas abajo
+        base_query = """ 
             SELECT p.persona_id, p.rut,
                    p.primer_nombre, p.segundo_nombre,
                    p.apellido_paterno, p.apellido_materno,
@@ -10704,9 +10763,8 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
             LEFT JOIN contrato c ON c.trabajador_id = t.trabajador_id AND c.estado = 'activo'
             WHERE p.activo = TRUE
         """
-        if rut:
+        if rut: #curor.execute envía la consulta y sus datos a las base de datos
             cursor.execute(base_query + " AND UPPER(REPLACE(p.rut, '.', '')) = %s", (_rut_sin_puntos(rut),))
-            #Toma el sql y los envia por la conexion a postgreSQL
         elif apellido:
             if len(apellido) < 3:
                 return {"success": False, "mensaje": "Minimo 3 caracteres para buscar por apellido"}
@@ -10715,8 +10773,8 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
         else:
             return {"success": False, "mensaje": "Debes ingresar un apellido o RUT"}
 
-        rows = cursor.fetchall() #trae del cursor las filas que PostgreSQL devolvió.
-        cursor.close(); conn.close()
+        rows = cursor.fetchall() #Entrega al codigo todas las filas del resultado, como una lista de tuplas
+        cursor.close(); conn.close()#libera el cursor  sus resultados y con.close hace rollback y devuelve la conexion pool para que la use otra peticion 
         empleados = []
         for r in rows:
             fi = r[7]
@@ -10749,7 +10807,7 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
                 "turno":            r[22] if r[22] in TURNOS_ASIGNABLES else TURNO_POR_DEFECTO,
                 "turno_horario":    _describir_turno(r[22] if r[22] in TURNOS_ASIGNABLES else TURNO_POR_DEFECTO)["horario"],
             })
-        return {"success": True, "empleados": empleados} # Devolver resultado en pantalla
+        return {"success": True, "empleados": empleados}
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11517,7 +11575,8 @@ def vacaciones_trabajador(trabajador_id: int, estado: str = None, fecha_desde: s
             return {"success": False, "mensaje": "Area no encontrada"}
         cursor.execute(
             """SELECT t.trabajador_id, p.primer_nombre || ' ' || p.apellido_paterno,
-                      p.cargo, sal.dias_disponibles, sal.dias_acumulados, sal.dias_utilizados
+                      p.cargo, sal.dias_disponibles, sal.dias_acumulados, sal.dias_utilizados,
+                      p.fecha_ingreso, t.meses_cotizados_previos
                FROM trabajador t
                JOIN persona p ON p.persona_id = t.persona_id
                LEFT JOIN saldo_vacaciones sal ON sal.trabajador_id = t.trabajador_id
@@ -11525,6 +11584,20 @@ def vacaciones_trabajador(trabajador_id: int, estado: str = None, fecha_desde: s
             (trabajador_id, j[0])
         )
         tw = cursor.fetchone()
+        # Saldo EN VIVO (misma formula que /mi-balance-vacaciones), no la
+        # columna legacy dias_disponibles.
+        _fi = tw[6] if tw else None
+        _hoy = dt.date.today()
+        if _fi:
+            _meses = (_hoy.year - _fi.year) * 12 + (_hoy.month - _fi.month)
+            if _hoy.day < _fi.day:
+                _meses -= 1
+            _meses = max(0, _meses)
+        else:
+            _meses = 0
+        saldo_acumulado_vivo = round(_meses * 1.25)
+        saldo_utilizado_vivo = int((tw[5] if tw else 0) or 0)
+        saldo_disponible_vivo = calcular_saldo_normal_disponible(_fi, tw[7] if tw else 0, 0, tw[5] if tw else 0)
         if not tw:
             return {"success": False, "mensaje": "Trabajador no pertenece a su area"}
 
@@ -11546,7 +11619,7 @@ def vacaciones_trabajador(trabajador_id: int, estado: str = None, fecha_desde: s
         solicitudes = [{"solicitud_id": r[0], "fecha_inicio": r[1].strftime("%d/%m/%Y") if r[1] else "—", "fecha_fin": r[2].strftime("%d/%m/%Y") if r[2] else "—", "dias_habiles": r[3], "estado": r[4], "observacion": r[5] or "—", "fecha_solicitud": r[6].strftime("%d/%m/%Y") if r[6] else "—"} for r in cursor.fetchall()]
 
         cursor.close(); conn.close()
-        return {"success": True, "nombre": tw[1], "cargo": tw[2] or "—", "saldo_disponible": tw[3] or 0, "saldo_acumulado": tw[4] or 0, "saldo_utilizado": tw[5] or 0, "solicitudes": solicitudes}
+        return {"success": True, "nombre": tw[1], "cargo": tw[2] or "—", "saldo_disponible": saldo_disponible_vivo, "saldo_acumulado": saldo_acumulado_vivo, "saldo_utilizado": saldo_utilizado_vivo, "solicitudes": solicitudes}
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
@@ -11711,11 +11784,11 @@ def listar_trabajadores_simple(payload: dict = Depends(verificar_token)):
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
-# ── BALANCE VACACIONES ────────────────────────────────────────
+# ── BALANCE VACACIONES ────────────────────────────────────────-------------------------------------------------
 @app.get("/mi-balance-vacaciones")
 def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
     try:
-        persona_id = get_persona_id(payload)
+        persona_id = get_persona_id(payload) #Este dato lo obtiene desde la credencial de la sesion con get persona
         conn = get_connection()
         cursor = conn.cursor()
         cursor.execute(
@@ -11746,7 +11819,7 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
         if not r:
             return {"success": False, "mensaje": "No se encontro informacion de vacaciones"}
 
-
+        #Para la VP solo necesita fecha ingreso, meses previos, fecha_certificado y dias progresivos
         (nombre, fecha_ingreso, meses_previos, dias_acumulados,
          dias_utilizados, dias_disponibles, dias_progresivos,
          ultima_actualizacion, sueldo_base, dias_vendidos,
@@ -11779,7 +11852,7 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
             meses_clinica = max(0, meses_clinica)
         else:
             meses_clinica = 0
-
+        #Limitar los meses previos a 120
         meses_previos_limitados = min(meses_previos or 0, 120)
         # El feriado normal (Art. 67 - 15 dias/año) se calcula SOLO
         # con la antiguedad en la clinica actual (meses_clinica). Las
@@ -11826,7 +11899,7 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
         # ── CALCULO DIAS PROGRESIVOS (Art. 68) ────────────────
         dias_vendidos_int = int(dias_vendidos or 0)
 
-        if fecha_ingreso:
+        if fecha_ingreso: #En esta parte se reciben los datos del paquete de arriba
             prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_limitados, fecha_cert_prog)
             dias_prog_calculados  = prog["dias_prog_calculados"]
             cumple_progresivos    = prog["cumple_progresivos"]
@@ -11836,15 +11909,17 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
         else:
             dias_prog_calculados = 0
             cumple_progresivos   = False
-            meses_faltantes      = max(0, 120 - meses_previos_limitados)
+            meses_faltantes      = max(0, 120 - meses_previos_limitados) 
             anos_desde_inicio    = 0
             fecha_inicio_ben     = None
 
-        # Descontar dias ya vendidos
+        # Descontar dias ya vendidos y actualizar el saldo actual
         dias_prog_disponibles = max(0, dias_prog_calculados - dias_vendidos_int)
         dias_prog_final       = dias_prog_disponibles
 
         # Actualizar BD si el calculado neto es distinto al guardado
+        #Compara el valor recién calculado con el que ya estaba guardado en saldo_vacaciones.dias_progresivos
+        #si son iguales no hace nada, si son distintos actualiza
         if dias_prog_disponibles != int(dias_progresivos or 0):
             conn2 = get_connection()
             cursor2 = conn2.cursor()
@@ -11860,11 +11935,12 @@ def get_balance_vacaciones(payload: dict = Depends(verificar_token)):
             cursor2.close()
             conn2.close()
 
-        return {
+        return { #Para este paso el endpoint arma la respuesta para la pantalla 
             "success":               True,
             "nombre":                nombre or "",
             "fecha_ingreso":         fecha_ingreso.strftime("%d/%m/%Y") if fecha_ingreso else "—",
             "meses_clinica":         meses_clinica,
+            "anos_clinica":          meses_clinica // 12,
             "meses_previos":         meses_previos_limitados,
             "total_meses":           total_meses,
             "factor_acumulacion":    1.25,
@@ -12090,10 +12166,10 @@ def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verif
         else:
             cursor.execute("UPDATE cuenta_acceso SET persona_id = %s WHERE cuenta_id = %s", (persona_id, data.cuenta_id))
         cursor.execute(
-            """INSERT INTO trabajador (persona_id, departamento_id, meses_cotizados_previos)
-               VALUES (%s, (SELECT departamento_id FROM departamento WHERE codigo='SC' LIMIT 1), 0)
+            """INSERT INTO trabajador (persona_id, departamento_id, meses_cotizados_previos, discapacidad)
+               VALUES (%s, (SELECT departamento_id FROM departamento WHERE codigo='SC' LIMIT 1), 0, %s)
                RETURNING trabajador_id""",
-            (persona_id,)
+            (persona_id, (data.discapacidad or "").strip() or None)
         )
         trabajador_id = cursor.fetchone()[0]
         cursor.execute(
