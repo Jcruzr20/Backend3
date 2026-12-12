@@ -802,6 +802,9 @@ class RegistroRequest(BaseModel):
     correo: str
     contrasena: str
 
+class RestablecerContrasenaRequest(BaseModel):
+    persona_id: int
+
 class CambiarContrasenaRequest(BaseModel):
     contrasena_actual: str
     contrasena_nueva:  str
@@ -12528,6 +12531,76 @@ def cambiar_contrasena(data: CambiarContrasenaRequest, payload: dict = Depends(v
         raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+# ── RESTABLECER CONTRASENA (administrador) ────────────────────────
+# Reemplaza al "olvide mi contrasena" mientras no haya correo configurado: el
+# administrador genera una clave temporal aleatoria (se muestra UNA vez), la
+# cuenta se desbloquea y el trabajador queda obligado a cambiarla al ingresar.
+@app.post("/admin/restablecer-contrasena")
+def restablecer_contrasena(data: RestablecerContrasenaRequest, payload: dict = Depends(verificar_token)):
+    try:
+        verificar_rol(payload, ["admin"])
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT cuenta_id, correo_institucional FROM cuenta_acceso WHERE persona_id = %s",
+            (data.persona_id,)
+        )
+        fila = cursor.fetchone()
+        if not fila:
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "Esta persona no tiene una cuenta de acceso"}
+        cuenta_id, correo = fila
+        temporal = generar_contrasena_inicial()
+        cursor.execute(
+            """UPDATE cuenta_acceso
+               SET contrasena = %s, debe_cambiar_contrasena = TRUE,
+                   intentos_fallidos = 0, bloqueada_hasta = NULL
+               WHERE cuenta_id = %s""",
+            (encriptar_contrasena(temporal), cuenta_id)
+        )
+        # La contrasena nunca se guarda en la auditoria.
+        registrar_auditoria(
+            cursor, payload,
+            modulo="Cuentas de acceso", tabla="cuenta_acceso", registro_id=cuenta_id,
+            operacion="MODIFICAR", campo="contrasena",
+            valor_anterior="(no se registra)",
+            valor_nuevo="Contraseña restablecida por el administrador",
+            persona_id_trabajador=data.persona_id,
+        )
+        conn.commit(); cursor.close(); conn.close()
+        registrar_acceso(cuenta_id, correo, "cambio_contrasena", None, "restablecida por administrador")
+        return {"success": True, "mensaje": "Contraseña restablecida", "correo": correo,
+                "contrasena_temporal": temporal}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+
+# ── CONFIGURACION PUBLICA / SALUD ─────────────────────────────────
+# Sin autenticacion y sin datos sensibles: la app la usa para saber si debe
+# mostrar "Solicitar acceso" en el login.
+@app.get("/configuracion-publica")
+def configuracion_publica():
+    return {
+        "registro_publico": bool(REGISTRO_PUBLICO_HABILITADO),
+        "modo_activacion": MODO_ACTIVACION_CUENTA,
+        "dias_vigencia_solicitud": DIAS_VIGENCIA_SOLICITUD,
+    }
+
+
+@app.get("/salud")
+def salud():
+    """Comprobacion de vida y de base de datos (para monitoreo)."""
+    try:
+        conn = get_connection()
+        cur = conn.cursor(); cur.execute("SELECT 1"); cur.fetchone()
+        cur.close(); conn.close()
+        return {"estado": "ok", "base_de_datos": "ok"}
+    except Exception:
+        raise HTTPException(status_code=503, detail="Base de datos no disponible")
+
 
 # ── PERFIL ────────────────────────────────────────────────────
 @app.get("/perfil")

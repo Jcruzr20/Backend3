@@ -190,6 +190,28 @@ class TestCuentas(BaseAdmin):
         ev = {r[0] for r in c.fetchall()}; con.close()
         self.assertIn("login_fallido", ev); self.assertIn("cuenta_creada_admin", ev)
 
+    def test_16_admin_restablece_contrasena_y_obliga_a_cambiarla(self):
+        r = post("/admin/crear-trabajador", datos_trabajador(self.correo, self.rut), self.admin)
+        self.assertTrue(r["success"], r)
+        con = db(); c = con.cursor()
+        c.execute("SELECT persona_id FROM persona WHERE correo_institucional=%s", (self.correo,))
+        pid = c.fetchone()[0]; con.close()
+        for _ in range(5): login(self.correo, "Mala12345")          # bloquea la cuenta
+        rr = post("/admin/restablecer-contrasena", {"persona_id": pid}, self.admin)
+        self.assertTrue(rr["success"], rr); temp = rr["contrasena_temporal"]
+        self.assertNotEqual(temp, r["contrasena_inicial"])
+        l = login(self.correo, temp)
+        self.assertTrue(l["success"], f"no desbloqueo la cuenta: {l}"); self.assertTrue(l["debe_cambiar_contrasena"])
+        # un trabajador comun no puede restablecer claves
+        usr = login("bernardita.alonso@accaconcagua.cl", "Aconcagua2024!")["access_token"]
+        self.assertEqual(requests.post(API + "/admin/restablecer-contrasena", json={"persona_id": pid},
+                         headers={"Authorization": f"Bearer {usr}"}, timeout=20).status_code, 403)
+
+    def test_17_configuracion_publica_y_salud(self):
+        cfg = requests.get(API + "/configuracion-publica", timeout=20).json()
+        self.assertIn("registro_publico", cfg); self.assertNotIn("secret", str(cfg).lower())
+        self.assertEqual(requests.get(API + "/salud", timeout=20).json()["estado"], "ok")
+
 
 class TestVacaciones(BaseAdmin):
     @classmethod
