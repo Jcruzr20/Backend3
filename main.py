@@ -1771,6 +1771,41 @@ def dias_vacaciones_por_estado(cursor, trabajador_id, tipo_dias, estado) -> int:
     return int(cursor.fetchone()[0])
 
 
+def dias_progresivos_disponibles(cursor, trabajador_id, reservar_pendientes=True) -> int:
+    """UNICA fuente del saldo de dias progresivos (Art. 68). Se usa al solicitar
+    vacaciones, al solicitar compensacion y en el balance.
+
+    disponibles = devengados - vendidos (compensaciones aprobadas)
+                  - usados en vacaciones aprobadas
+                  - reservados por solicitudes pendientes (vacaciones y compensaciones)
+    Antes cada ruta lo calculaba distinto y la compensacion ignoraba lo ya
+    compensado/usado, por lo que se podian pagar los mismos dias varias veces."""
+    cursor.execute(
+        """SELECT p.fecha_ingreso, t.meses_cotizados_previos, COALESCE(sv.dias_vendidos, 0),
+                  (SELECT cp.fecha_presentacion_certificado FROM cotizaciones_previas cp
+                    WHERE cp.trabajador_id = t.trabajador_id ORDER BY cp.cotiz_id DESC LIMIT 1)
+           FROM trabajador t
+           JOIN persona p ON p.persona_id = t.persona_id
+           LEFT JOIN saldo_vacaciones sv ON sv.trabajador_id = t.trabajador_id
+           WHERE t.trabajador_id = %s""",
+        (trabajador_id,),
+    )
+    fila = cursor.fetchone()
+    if not fila or not fila[0]:
+        return 0
+    fecha_ing, meses, vendidos, cert = fila
+    devengados = calcular_dias_progresivos(fecha_ing, min(int(meses or 0), 120), cert)["dias_prog_calculados"]
+    disponibles = devengados - int(vendidos) - dias_vacaciones_por_estado(cursor, trabajador_id, 'progresivo', 'Aprobada')
+    if reservar_pendientes:
+        disponibles -= dias_vacaciones_por_estado(cursor, trabajador_id, 'progresivo', 'Pendiente')
+        cursor.execute(
+            "SELECT COALESCE(SUM(dias_compensados), 0) FROM compensacion_progresiva WHERE trabajador_id = %s AND estado = 'pendiente'",
+            (trabajador_id,),
+        )
+        disponibles -= int(cursor.fetchone()[0])
+    return max(0, disponibles)
+
+
 # ── SOLICITAR VACACIONES ──────────────────────────────────────RF 14 - RF 16
 @app.post("/solicitar-vacaciones")
 def solicitar_vacaciones(data: SolicitudVacacionesRequest, payload: dict = Depends(verificar_token)):
@@ -1845,12 +1880,7 @@ def solicitar_vacaciones(data: SolicitudVacacionesRequest, payload: dict = Depen
         if data.tipo_dias == 'normal':
             disponible = calcular_saldo_normal_disponible(fi_ing, meses_prev, 0, dias_util) - reservado
         else:
-            if fi_ing:
-                prog = calcular_dias_progresivos(fi_ing, meses_prev_lim, fecha_cert)
-                consumidos = dias_vacaciones_por_estado(cursor, trabajador_id, 'progresivo', 'Aprobada')
-                disponible = max(0, prog["dias_prog_calculados"] - int(dias_vend or 0) - consumidos) - reservado
-            else:
-                disponible = 0
+            disponible = dias_progresivos_disponibles(cursor, trabajador_id)   # ya descuenta pendientes
         disponible = max(0, disponible)
         if dias > disponible:
             cursor.close(); conn.close()
@@ -12791,15 +12821,8 @@ def solicitar_compensacion(body: SolicitudCompensacion, payload: dict = Depends(
             cursor.close(); conn.close()
             return {"success": False, "mensaje": "El trabajador no tiene un sueldo base activo registrado"}
 
-        meses_previos_lim = min(int(meses_previos or 0), 120)
-
-        if fecha_ingreso:
-            prog = calcular_dias_progresivos(fecha_ingreso, meses_previos_lim, fecha_cert_prog)
-            dias_prog_calculados = prog["dias_prog_calculados"]
-        else:
-            dias_prog_calculados = 0
-
-        dias_progresivos = max(int(dias_progresivos_bd or 0), dias_prog_calculados)
+        # Saldo real: devengados - ya compensados - usados en vacaciones - reservados.
+        dias_progresivos = dias_progresivos_disponibles(cursor, trabajador_id)
 
         if body.dias_a_compensar <= 0:
             cursor.close(); conn.close()

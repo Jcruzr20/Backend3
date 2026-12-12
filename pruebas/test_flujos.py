@@ -330,6 +330,28 @@ class TestVacaciones(BaseAdmin):
             con = db(); c = con.cursor()
             c.execute("DELETE FROM feriado WHERE descripcion='Feriado de prueba'"); con.commit(); con.close()
 
+    def test_28_compensacion_progresiva_no_se_paga_dos_veces(self):
+        con = db(); c = con.cursor()
+        c.execute("UPDATE trabajador SET meses_cotizados_previos=120 WHERE persona_id=(SELECT persona_id FROM persona WHERE correo_institucional=%s)", (self.correo,))
+        c.execute("DELETE FROM compensacion_progresiva WHERE trabajador_id=(SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s)", (self.correo,))
+        c.execute("UPDATE saldo_vacaciones SET dias_vendidos=0 WHERE trabajador_id=(SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s)", (self.correo,))
+        con.commit(); con.close()
+        disp = get("/mi-balance-vacaciones", self.tok)["dias_progresivos"]
+        self.assertGreaterEqual(disp, 3)
+        body = lambda n: {"dias_a_compensar": n, "monto_calculado": 1}
+        r = post("/solicitar-compensacion-progresiva", body(disp + 1), self.tok)
+        self.assertFalse(r["success"], "permitio compensar mas de lo disponible")
+        r = post("/solicitar-compensacion-progresiva", body(disp), self.tok)
+        self.assertTrue(r["success"], r); cid = r["compensacion_id"]
+        # pendiente: reserva los dias (no se puede pedir vacaciones progresivas con ellos)
+        lu = proximo_habil(dt.date.today() + dt.timedelta(days=250)); lu = lu - dt.timedelta(days=lu.weekday())
+        self.assertFalse(self.sol(lu, lu, "progresivo")["success"], "los dias reservados por una compensacion pendiente se pueden usar")
+        ok = put(f"/aprobar-compensacion/{cid}", {"estado": "Aprobada", "observacion": ""}, self.admin)
+        self.assertTrue(ok["success"], ok)
+        self.assertEqual(get("/mi-balance-vacaciones", self.tok)["dias_progresivos"], 0)
+        again = post("/solicitar-compensacion-progresiva", body(1), self.tok)
+        self.assertFalse(again["success"], "se pudieron compensar de nuevo dias ya pagados")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
