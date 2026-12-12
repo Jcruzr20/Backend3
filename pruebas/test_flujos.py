@@ -314,6 +314,22 @@ class TestVacaciones(BaseAdmin):
         r = self.sol(lu2, fin, "progresivo")
         self.assertFalse(r["success"], "permitio pedir mas progresivos de los disponibles")
 
+    def test_27_feriados_se_consultan_y_el_admin_los_agrega(self):
+        f = get("/feriados?anio=2026", self.tok)
+        self.assertTrue(f["success"]); self.assertGreater(len(f["feriados"]), 5)
+        self.assertEqual(requests.post(API + "/admin/feriados", json={"fecha": "2099-01-01", "descripcion": "x"},
+                         headers={"Authorization": f"Bearer {self.tok}"}, timeout=20).status_code, 403)
+        self.assertFalse(post("/admin/feriados", {"fecha": "31-12-2099", "descripcion": "Año nuevo"}, self.admin)["success"])
+        # un feriado nuevo cambia el conteo de dias habiles del servidor
+        lu = proximo_habil(dt.date.today() + dt.timedelta(days=200)); lu = lu - dt.timedelta(days=lu.weekday())
+        self.assertTrue(post("/admin/feriados", {"fecha": (lu + dt.timedelta(days=2)).isoformat(), "descripcion": "Feriado de prueba"}, self.admin)["success"])
+        try:
+            r = self.sol(lu, lu + dt.timedelta(days=4))
+            self.assertTrue(r["success"], r); self.assertEqual(r["dias_habiles"], 4, "no descontó el feriado nuevo")
+        finally:
+            con = db(); c = con.cursor()
+            c.execute("DELETE FROM feriado WHERE descripcion='Feriado de prueba'"); con.commit(); con.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

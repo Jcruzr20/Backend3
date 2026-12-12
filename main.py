@@ -802,6 +802,10 @@ class RegistroRequest(BaseModel):
     correo: str
     contrasena: str
 
+class FeriadoRequest(BaseModel):
+    fecha: str
+    descripcion: str
+
 class RestablecerContrasenaRequest(BaseModel):
     persona_id: int
 
@@ -12572,6 +12576,60 @@ def restablecer_contrasena(data: RestablecerContrasenaRequest, payload: dict = D
         registrar_acceso(cuenta_id, correo, "cambio_contrasena", None, "restablecida por administrador")
         return {"success": True, "mensaje": "Contraseña restablecida", "correo": correo,
                 "contrasena_temporal": temporal}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+
+# ── FERIADOS (fuente unica para el calculo de dias habiles) ─────────
+# La app ya no tiene los feriados escritos a mano: los consulta aqui. Asi
+# el servidor y la pantalla cuentan exactamente los mismos dias habiles.
+@app.get("/feriados")
+def listar_feriados(anio: int = None, payload: dict = Depends(verificar_token)):
+    try:
+        conn = get_connection()
+        cursor = conn.cursor()
+        if anio:
+            cursor.execute("SELECT fecha, descripcion FROM feriado WHERE EXTRACT(YEAR FROM fecha) = %s ORDER BY fecha", (anio,))
+        else:
+            cursor.execute("SELECT fecha, descripcion FROM feriado ORDER BY fecha")
+        filas = cursor.fetchall()
+        cursor.close(); conn.close()
+        return {"success": True,
+                "feriados": [{"fecha": f.isoformat(), "descripcion": d} for f, d in filas]}
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+
+@app.post("/admin/feriados")
+def guardar_feriado(data: FeriadoRequest, payload: dict = Depends(verificar_token)):
+    try:
+        verificar_rol(payload, ["admin"])
+        try:
+            fecha = dt.date.fromisoformat(data.fecha)
+        except ValueError:
+            return {"success": False, "mensaje": "La fecha debe tener formato AAAA-MM-DD"}
+        desc = (data.descripcion or "").strip()
+        if len(desc) < 3 or len(desc) > 100:
+            return {"success": False, "mensaje": "La descripción debe tener entre 3 y 100 caracteres"}
+        if not (2020 <= fecha.year <= 2100):
+            return {"success": False, "mensaje": "El año debe estar entre 2020 y 2100"}
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """INSERT INTO feriado (fecha, descripcion) VALUES (%s, %s)
+               ON CONFLICT (fecha) DO UPDATE SET descripcion = EXCLUDED.descripcion""",
+            (fecha, desc)
+        )
+        registrar_auditoria(
+            cursor, payload,
+            modulo="Parametros - Feriados", tabla="feriado", registro_id=fecha.isoformat(),
+            operacion="CREAR/MODIFICAR", campo="feriado",
+            valor_anterior=None, valor_nuevo=f"{fecha.isoformat()} {desc}",
+        )
+        conn.commit(); cursor.close(); conn.close()
+        return {"success": True, "mensaje": "Feriado guardado"}
     except HTTPException:
         raise
     except Exception as e:
