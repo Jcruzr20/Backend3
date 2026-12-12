@@ -104,7 +104,7 @@ def _crear_pool_conexiones():  # Crea el pool de conexiones (se llama una sola v
         dbname=os.getenv("DB_NAME"),   # Nombre de la base de datos
         user=os.getenv("DB_USER"), # Usuario con el que se entra a la base
         password=os.getenv("DB_PASSWORD"),     # Contraseña (nunca se escribe en el código)
-        sslmode='require'      # Obliga a que la conexión sea cifrada (SSL)
+        sslmode=os.getenv("DB_SSLMODE", "require")  # Cifrado SSL (configurable para BD local)
     )
 
 
