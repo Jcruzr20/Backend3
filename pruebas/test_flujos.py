@@ -352,6 +352,27 @@ class TestVacaciones(BaseAdmin):
         again = post("/solicitar-compensacion-progresiva", body(1), self.tok)
         self.assertFalse(again["success"], "se pudieron compensar de nuevo dias ya pagados")
 
+    def test_29_el_trabajador_puede_cancelar_sus_solicitudes(self):
+        base = get("/mi-balance-vacaciones", self.tok)["dias_disponibles"]
+        lu = proximo_habil(dt.date.today() + dt.timedelta(days=300)); lu = lu - dt.timedelta(days=lu.weekday())
+        # pendiente: cancelar libera la reserva
+        self.assertTrue(self.sol(lu, lu + dt.timedelta(days=1))["success"])
+        sid = get("/mis-solicitudes-vacaciones", self.tok)["solicitudes"][0]
+        self.assertTrue(sid["puede_cancelar"])
+        r = put(f"/solicitud-vacaciones/{sid['id_solicitud']}/cancelar", None, self.tok)
+        self.assertTrue(r["success"], r)
+        self.assertTrue(self.sol(lu, lu + dt.timedelta(days=1))["success"], "la reserva no se libero al cancelar")
+        # aprobada y futura: cancelar devuelve los dias al saldo
+        sid = get("/mis-solicitudes-vacaciones", self.tok)["solicitudes"][0]["id_solicitud"]
+        self.assertTrue(put(f"/admin/solicitudes-vacaciones/{sid}", {"estado": "Aprobada", "observacion": ""}, self.admin)["success"])
+        self.assertEqual(get("/mi-balance-vacaciones", self.tok)["dias_disponibles"], base - 2)
+        self.assertTrue(put(f"/solicitud-vacaciones/{sid}/cancelar", None, self.tok)["success"])
+        self.assertEqual(get("/mi-balance-vacaciones", self.tok)["dias_disponibles"], base, "no devolvio los dias")
+        # no se puede cancelar dos veces, ni la de otra persona
+        self.assertFalse(put(f"/solicitud-vacaciones/{sid}/cancelar", None, self.tok)["success"])
+        otro = login("bernardita.alonso@accaconcagua.cl", "Aconcagua2024!")["access_token"]
+        self.assertFalse(put(f"/solicitud-vacaciones/{sid}/cancelar", None, otro)["success"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1903,6 +1903,67 @@ def solicitar_vacaciones(data: SolicitudVacacionesRequest, payload: dict = Depen
             pass
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
 
+# ── CANCELAR SOLICITUD DE VACACIONES (trabajador) ──────────────────
+# Antes el trabajador no podia retirar una solicitud: quedaba pendiente hasta
+# que el admin la resolviera. Una aprobada que aun no empieza tambien se puede
+# cancelar y sus dias vuelven al saldo.
+@app.put("/solicitud-vacaciones/{id_solicitud}/cancelar")
+def cancelar_solicitud_vacaciones(id_solicitud: int, payload: dict = Depends(verificar_token)):
+    conn = None
+    try:
+        persona_id = get_persona_id(payload)
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT sv.estado, sv.tipo_dias, sv.dias_habiles, sv.fecha_inicio, sv.fecha_fin,
+                      t.trabajador_id, sal.saldo_id, sal.dias_utilizados, sal.dias_progresivos
+               FROM solicitud_vacaciones sv
+               JOIN trabajador t ON t.trabajador_id = sv.trabajador_id
+               LEFT JOIN saldo_vacaciones sal ON sal.trabajador_id = t.trabajador_id
+               WHERE sv.solicitud_id = %s AND t.persona_id = %s
+               FOR UPDATE OF sv""",
+            (id_solicitud, persona_id),
+        )
+        r = cursor.fetchone()
+        if not r:
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "Solicitud no encontrada"}
+        estado, tipo, dias, fi, ff, trabajador_id, saldo_id, utilizados, progresivos = r
+        if estado == 'Aprobada' and fi <= dt.date.today():
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": "Esta solicitud ya comenzó y no puede cancelarse; contacta al administrador"}
+        if estado not in ('Pendiente', 'Aprobada'):
+            cursor.close(); conn.close()
+            return {"success": False, "mensaje": f"Una solicitud {estado.lower()} no puede cancelarse"}
+
+        cursor.execute(
+            """UPDATE solicitud_vacaciones
+               SET estado = 'Cancelada', observacion = 'Cancelada por el trabajador', fecha_decision = NOW()
+               WHERE solicitud_id = %s""",
+            (id_solicitud,),
+        )
+        if estado == 'Aprobada' and saldo_id:
+            # Se devuelve el saldo que se descontó al aprobar.
+            if tipo == 'progresivo':
+                cursor.execute("UPDATE saldo_vacaciones SET dias_progresivos = COALESCE(dias_progresivos,0) + %s, ultima_actualizacion = NOW() WHERE saldo_id = %s", (dias, saldo_id))
+            else:
+                cursor.execute("UPDATE saldo_vacaciones SET dias_utilizados = GREATEST(0, COALESCE(dias_utilizados,0) - %s), ultima_actualizacion = NOW() WHERE saldo_id = %s", (dias, saldo_id))
+        registrar_auditoria(
+            cursor, payload,
+            modulo="Vacaciones - Solicitudes", tabla="solicitud_vacaciones",
+            registro_id=id_solicitud, operacion="UPDATE",
+            campo=f"estado (solicitud {fi.strftime('%d/%m/%Y')} a {ff.strftime('%d/%m/%Y')}, {dias} dias {tipo})",
+            valor_anterior=estado, valor_nuevo="Cancelada", trabajador_id=trabajador_id,
+        )
+        conn.commit(); cursor.close(); conn.close()
+        return {"success": True, "mensaje": "Solicitud cancelada" + (" y sus días volvieron a tu saldo" if estado == 'Aprobada' else "")}
+    except Exception as e:
+        try:
+            if conn: conn.rollback(); conn.close()
+        except Exception:
+            pass
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
 # ── MIS SOLICITUDES VACACIONES ────────────────────────────────RF 20
 @app.get("/mis-solicitudes-vacaciones")
 def get_mis_solicitudes(anio: int = None, payload: dict = Depends(verificar_token)):
@@ -1913,7 +1974,7 @@ def get_mis_solicitudes(anio: int = None, payload: dict = Depends(verificar_toke
         query = """
             SELECT sv.solicitud_id, sv.fecha_inicio, sv.fecha_fin,
                    sv.dias_habiles, sv.estado, sv.observacion,
-                   sv.fecha_solicitud, sv.fecha_decision
+                   sv.fecha_solicitud, sv.fecha_decision, sv.tipo_dias
             FROM solicitud_vacaciones sv
             JOIN trabajador t ON t.trabajador_id = sv.trabajador_id
             WHERE t.persona_id = %s
@@ -1937,6 +1998,9 @@ def get_mis_solicitudes(anio: int = None, payload: dict = Depends(verificar_toke
                 "observacion":     r[5] or "",
                 "fecha_solicitud": r[6].strftime("%d/%m/%Y") if r[6] else "—",
                 "fecha_decision":  r[7].strftime("%d/%m/%Y") if r[7] else None,
+                "tipo_dias":       r[8],
+                # Se puede cancelar una pendiente, o una aprobada que aun no empieza.
+                "puede_cancelar":  r[4] == 'Pendiente' or (r[4] == 'Aprobada' and r[1] > dt.date.today()),
             })
         return {"success": True, "solicitudes": solicitudes}
     except Exception as e:
