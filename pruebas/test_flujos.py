@@ -373,6 +373,20 @@ class TestVacaciones(BaseAdmin):
         otro = login("bernardita.alonso@accaconcagua.cl", "Aconcagua2024!")["access_token"]
         self.assertFalse(put(f"/solicitud-vacaciones/{sid}/cancelar", None, otro)["success"])
 
+    def test_30_el_admin_ve_el_mismo_saldo_progresivo_que_el_trabajador(self):
+        con = db(); c = con.cursor()
+        c.execute("UPDATE trabajador SET meses_cotizados_previos=120 WHERE persona_id=(SELECT persona_id FROM persona WHERE correo_institucional=%s)", (self.correo,))
+        c.execute("UPDATE saldo_vacaciones SET dias_vendidos=0, dias_progresivos=0 WHERE trabajador_id=(SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s)", (self.correo,))
+        c.execute("DELETE FROM compensacion_progresiva WHERE trabajador_id=(SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s)", (self.correo,))
+        con.commit(); con.close()
+        saldo = get("/mi-balance-vacaciones", self.tok)["dias_progresivos"]
+        lu = proximo_habil(dt.date.today() + dt.timedelta(days=330)); lu = lu - dt.timedelta(days=lu.weekday())
+        self.assertTrue(self.sol(lu, lu, "progresivo")["success"])
+        lista = get("/admin/solicitudes-vacaciones?estado=Pendiente", self.admin)["solicitudes"]
+        mia = [s for s in lista if s["rut"] == self.rut][0]
+        self.assertEqual(mia["saldo_actual"], saldo, "el admin ve un saldo progresivo distinto al del trabajador")
+        self.assertEqual(mia["saldo_despues"], saldo - 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

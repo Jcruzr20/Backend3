@@ -2021,7 +2021,8 @@ def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = 
                    p.cargo, p.fecha_ingreso,
                    t.meses_cotizados_previos,
                    sal.dias_acumulados, sal.dias_utilizados, sal.dias_progresivos,
-                   p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin
+                   p2.primer_nombre || ' ' || p2.apellido_paterno AS nombre_admin,
+                   t.trabajador_id, p.rut
             FROM solicitud_vacaciones sv
             JOIN trabajador t ON t.trabajador_id = sv.trabajador_id
             JOIN persona p ON p.persona_id = t.persona_id
@@ -2040,17 +2041,18 @@ def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = 
         query += " ORDER BY sv.fecha_solicitud DESC"
         cursor.execute(query, params)
         rows = cursor.fetchall()
-        cursor.close(); conn.close()
         solicitudes = []
         for r in rows:
             (solicitud_id, fecha_inicio, fecha_fin, dias_habiles, estado_sol, observacion,
              fecha_solicitud, revisado_por, tipo_dias, nombre, cargo, fecha_ingreso,
-             meses_previos, dias_acumulados, dias_utilizados, dias_progresivos, nombre_admin) = r
+             meses_previos, dias_acumulados, dias_utilizados, dias_progresivos, nombre_admin,
+             trabajador_id_fila, rut_fila) = r
 
             tipo_dias = tipo_dias or 'normal'
 
             if tipo_dias == 'progresivo':
-                saldo = int(dias_progresivos or 0)
+                # Misma fuente que ve el trabajador (antes se leia la columna legacy).
+                saldo = dias_progresivos_disponibles(cursor, trabajador_id_fila, reservar_pendientes=False)
             else:
                 saldo = calcular_saldo_normal_disponible(fecha_ingreso, meses_previos, dias_acumulados, dias_utilizados)
 
@@ -2064,12 +2066,14 @@ def get_solicitudes_admin(estado: str = None, anio: int = None, payload: dict = 
                 "fecha_solicitud": fecha_solicitud.strftime("%d/%m/%Y") if fecha_solicitud else "—",
                 "tipo_dias":       tipo_dias,
                 "nombre":          nombre,
+                "rut":             rut_fila,
                 "cargo":           cargo or "—",
                 "saldo_actual":    saldo,
                 "saldo_despues":   max(0, saldo - dias_habiles),
                 "nombre_admin":    nombre_admin or "",
                 "expandida":       False,
             })
+        cursor.close(); conn.close()
         return {"success": True, "solicitudes": solicitudes}
     except HTTPException:
         raise
