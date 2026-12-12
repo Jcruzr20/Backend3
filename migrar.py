@@ -40,6 +40,8 @@ def main():
     cur.execute("""CREATE TABLE IF NOT EXISTS schema_migraciones (
         version VARCHAR(10) PRIMARY KEY, nombre TEXT NOT NULL,
         aplicada_en TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+    # En Supabase toda tabla de public debe tener RLS (si no, la API publica la expone).
+    cur.execute("ALTER TABLE schema_migraciones ENABLE ROW LEVEL SECURITY")
     con.commit()
     cur.execute("SELECT version FROM schema_migraciones")
     aplicadas = {r[0] for r in cur.fetchall()}
