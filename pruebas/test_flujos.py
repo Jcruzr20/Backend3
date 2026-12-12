@@ -79,6 +79,13 @@ def limpiar(correo):
     con.commit(); con.close()
 
 
+def limpiar_liq(correo):
+    con = db(); c = con.cursor()
+    c.execute("DELETE FROM liquidaciones_pdf WHERE trabajador_id IN (SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s)", (correo,))
+    con.commit(); con.close()
+    limpiar(correo)
+
+
 def datos_trabajador(correo, rut, ingreso="2005-03-01"):
     return {"correo_institucional": correo, "rut": rut, "primer_nombre": "ZZPrueba", "segundo_nombre": "",
             "apellido_paterno": "Automatica", "apellido_materno": "Test", "telefono": "+56911111111",
@@ -386,6 +393,53 @@ class TestVacaciones(BaseAdmin):
         mia = [s for s in lista if s["rut"] == self.rut][0]
         self.assertEqual(mia["saldo_actual"], saldo, "el admin ve un saldo progresivo distinto al del trabajador")
         self.assertEqual(mia["saldo_despues"], saldo - 1)
+
+
+class TestLiquidaciones(BaseAdmin):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.correo = f"zz.liq{random.randint(1000,9999)}@accaconcagua.cl"; cls.rut = rut_nuevo()
+        limpiar_liq(cls.correo)
+        r = post("/admin/crear-trabajador", datos_trabajador(cls.correo, cls.rut, "2020-01-06"), cls.admin)
+        assert r["success"], r
+        t = login(cls.correo, r["contrasena_inicial"])["access_token"]
+        post("/cambiar-contrasena", {"contrasena_actual": r["contrasena_inicial"], "contrasena_nueva": "ClaveLiq2026"}, t)
+        cls.tok = login(cls.correo, "ClaveLiq2026")["access_token"]
+        con = db(); c = con.cursor()
+        c.execute("SELECT t.trabajador_id FROM trabajador t JOIN persona p USING(persona_id) WHERE p.correo_institucional=%s", (cls.correo,))
+        tid = c.fetchone()[0]
+        for periodo, disp, cod in (("202610", True, "ZZLIQ0000001"), ("202609", False, "ZZLIQ0000002")):
+            c.execute("""INSERT INTO liquidaciones_pdf (periodo, nombre_archivo, archivo_pdf, tamano_bytes, codigo_verificacion, disponible, trabajador_id)
+                         VALUES (%s, %s, %s, %s, %s, %s, %s)""", (periodo, f"liq_{periodo}.pdf", psycopg2.Binary(b"%PDF-1.4 prueba"), 15, cod, disp, tid))
+        con.commit(); con.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        limpiar_liq(cls.correo)
+
+    def test_40_la_lista_informa_cual_esta_disponible(self):
+        r = get("/mis-liquidaciones", self.tok)
+        self.assertTrue(r["success"], r)
+        por = {l["periodo_codigo"]: l for l in r["liquidaciones"]}
+        self.assertEqual(por["202610"]["periodo"], "Octubre 2026")
+        self.assertTrue(por["202610"]["disponible"]); self.assertFalse(por["202609"]["disponible"])
+        self.assertEqual([l["periodo_codigo"] for l in r["liquidaciones"]], ["202610", "202609"], "no viene ordenada de la mas nueva")
+
+    def test_41_una_liquidacion_no_disponible_no_se_descarga_y_la_otra_si(self):
+        lista = get("/mis-liquidaciones", self.tok)["liquidaciones"]
+        ok_id = [l["id"] for l in lista if l["disponible"]][0]
+        no_id = [l["id"] for l in lista if not l["disponible"]][0]
+        a = requests.get(API + f"/descargar-liquidacion/{ok_id}", headers={"Authorization": f"Bearer {self.tok}"}, timeout=20)
+        self.assertEqual(a.status_code, 200); self.assertIn("pdf", a.headers.get("content-type", ""))
+        b = requests.get(API + f"/descargar-liquidacion/{no_id}", headers={"Authorization": f"Bearer {self.tok}"}, timeout=20)
+        self.assertIn(b.status_code, (403, 404))
+
+    def test_42_un_trabajador_no_descarga_la_liquidacion_de_otro(self):
+        lista = get("/mis-liquidaciones", self.tok)["liquidaciones"]
+        ajeno = login("bernardita.alonso@accaconcagua.cl", "Aconcagua2024!")["access_token"]
+        r = requests.get(API + f"/descargar-liquidacion/{lista[0]['id']}", headers={"Authorization": f"Bearer {ajeno}"}, timeout=20)
+        self.assertIn(r.status_code, (403, 404))
 
 
 if __name__ == "__main__":

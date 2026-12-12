@@ -10738,7 +10738,8 @@ def get_liquidaciones(payload: dict = Depends(verificar_token)):
         cursor = conn.cursor()
         cursor.execute(
             """SELECT lp.liquidacion_pdf_id, lp.nombre_archivo, lp.periodo,
-                      lp.tamano_bytes, lp.fecha_subida, lp.codigo_verificacion
+                      lp.tamano_bytes, lp.fecha_subida, lp.codigo_verificacion,
+                      COALESCE(lp.disponible, TRUE)
                FROM liquidaciones_pdf lp
                JOIN trabajador t ON t.trabajador_id = lp.trabajador_id
                WHERE t.persona_id = %s
@@ -10760,6 +10761,10 @@ def get_liquidaciones(payload: dict = Depends(verificar_token)):
                 "tamano_kb": round(r[3] / 1024, 1),
                 "fecha_subida": r[4].strftime("%d/%m/%Y"),
                 "codigo_verificacion": r[5] or "—",
+                # Antes no se informaba: la pantalla ofrecia descargar una
+                # liquidacion retirada y el servidor la rechazaba.
+                "disponible": bool(r[6]),
+                "periodo_codigo": r[2],   # 'AAAAMM', para ordenar y filtrar sin depender del texto
             })
         return {"success": True, "liquidaciones": liquidaciones}
     except Exception as e:
