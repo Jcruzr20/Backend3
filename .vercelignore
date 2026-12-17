@@ -1,0 +1,11 @@
+.env
+.env.*
+venv/
+__pycache__/
+pruebas/
+demo/
+migraciones/
+migrar.py
+cargar_feriados.py
+run_prueba.py
+*.log
