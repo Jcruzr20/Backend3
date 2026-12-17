@@ -289,8 +289,8 @@ def _rut_sin_puntos(rut: str) -> str:
     """
     Forma canonica de COMPARACION de un RUT: sin puntos ni espacios y
     con la K en mayuscula. Se usa en toda busqueda o chequeo de
-    duplicados por RUT, para que '13.184.896-k', '13.184.896-K' y
-    '13184896-K' sean siempre la misma persona.
+    duplicados por RUT, para que '12.345.678-5', '12.345.678-5' y
+    '12345678-5' sean siempre la misma persona.
     """
     return re.sub(r"[.\s]", "", rut or "").upper()
 
@@ -12462,8 +12462,8 @@ def completar_cuenta(data: CompletarCuentaRequest, payload: dict = Depends(verif
 # ── CREAR TRABAJADOR NUEVO ──────────────────────────────────────
 # El administrador crea la ficha del trabajador y su cuenta de acceso en un
 # solo paso (reemplaza al registro por codigo de 6 digitos). La cuenta queda
-# 'activa' y su contrasena inicial son los 6 primeros digitos del RUT, sin
-# puntos, sin guion y sin digito verificador (ej: 18.679.609-8 -> 186796).
+# 'activa' con una contrasena inicial aleatoria (generar_contrasena_inicial)
+# que se muestra una sola vez al administrador y debe cambiarse al ingresar.
 @app.post("/admin/crear-trabajador")
 def crear_trabajador(data: CrearTrabajadorRequest, payload: dict = Depends(verificar_token)):
     try:
