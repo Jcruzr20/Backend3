@@ -219,6 +219,21 @@ class TestCuentas(BaseAdmin):
         self.assertIn("registro_publico", cfg); self.assertNotIn("secret", str(cfg).lower())
         self.assertEqual(requests.get(API + "/salud", timeout=20).json()["estado"], "ok")
 
+    def test_18_directorio_de_personas_para_el_admin(self):
+        r = post("/admin/crear-trabajador", datos_trabajador(self.correo, self.rut), self.admin)
+        self.assertTrue(r["success"], r)
+        todos = get("/buscar-empleados?todos=true", self.admin)
+        self.assertTrue(todos["success"], todos)
+        mio = [e for e in todos["empleados"] if e["rut"] == self.rut]
+        self.assertEqual(len(mio), 1, "el directorio no lista a todo el personal")
+        self.assertEqual(mio[0]["rol"], "usuario")
+        est = {p["persona_id"]: p for p in get("/admin/personas-estado", self.admin)["personas"]}
+        yo = est[mio[0]["id_empleado"]]
+        self.assertTrue(yo["clave_temporal"], "una cuenta nueva debe figurar con clave temporal")
+        self.assertFalse(yo["bloqueada"])
+        usr = login("bernardita.alonso@accaconcagua.cl", "Aconcagua2024!")["access_token"]
+        self.assertEqual(requests.get(API + "/admin/personas-estado", headers={"Authorization": f"Bearer {usr}"}, timeout=20).status_code, 403)
+
 
 class TestVacaciones(BaseAdmin):
     @classmethod

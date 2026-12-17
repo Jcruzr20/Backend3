@@ -11004,7 +11004,7 @@ def editar_empleado(persona_id_param: int, data: EmpleadoRequest, payload: dict 
 
 # ── BUSCAR EMPLEADOS ────────────────────RF 09 - RF 27 (luego desglose-liquidacion ) +62 +64 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 @app.get("/buscar-empleados") # RF 33 luego bono-excepcional -- RF 34 Luego liquidacion-cerrada
-def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depends(verificar_token)):
+def buscar_empleados(apellido: str = None, rut: str = None, todos: bool = False, payload: dict = Depends(verificar_token)):
     try:
         verificar_rol(payload, ["admin"])
         conn = get_connection() #Toma una conexion pool de la base de datos 
@@ -11035,6 +11035,10 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
                 return {"success": False, "mensaje": "Minimo 3 caracteres para buscar por apellido"}
             cursor.execute(base_query + " AND (p.apellido_paterno ILIKE %s OR p.apellido_materno ILIKE %s) ORDER BY p.apellido_paterno",
                            (f'%{apellido}%', f'%{apellido}%'))
+        elif todos:
+            # Directorio completo del personal (antes solo se podia buscar por
+            # apellido o RUT, y el administrador no veia a su equipo de una vez).
+            cursor.execute(base_query + " ORDER BY p.apellido_paterno, p.apellido_materno, p.primer_nombre")
         else:
             return {"success": False, "mensaje": "Debes ingresar un apellido o RUT"}
 
@@ -11045,6 +11049,7 @@ def buscar_empleados(apellido: str = None, rut: str = None, payload: dict = Depe
             fi = r[7]
             empleados.append({
                 "id_empleado":      r[0],
+                "rol":              r[18],
                 "rut":              r[1],
                 "nombres":          f"{r[2]} {r[3] or ''}".strip(),
                 "apellidos":        f"{r[4]} {r[5]}",
@@ -12638,6 +12643,41 @@ def cambiar_contrasena(data: CambiarContrasenaRequest, payload: dict = Depends(v
         raise
     except Exception as e:
         return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
+# ── ESTADO DE LAS CUENTAS DEL PERSONAL (administrador) ─────────────
+# Para la pantalla "Personas": rol, si la cuenta esta bloqueada, si aun usa la
+# clave temporal, departamento y ultimo ingreso de cada persona.
+@app.get("/admin/personas-estado")
+def personas_estado(payload: dict = Depends(verificar_token)):
+    try:
+        verificar_rol(payload, ["admin"])
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT p.persona_id, ca.rol, ca.estado_cuenta,
+                      (ca.bloqueada_hasta IS NOT NULL AND ca.bloqueada_hasta > (NOW() AT TIME ZONE 'UTC')) AS bloqueada,
+                      COALESCE(ca.debe_cambiar_contrasena, FALSE), d.nombre,
+                      (SELECT MAX(a.creado_en) FROM auditoria_acceso a
+                        WHERE a.cuenta_id = ca.cuenta_id AND a.evento = 'login_ok')
+               FROM persona p
+               JOIN cuenta_acceso ca ON ca.persona_id = p.persona_id
+               LEFT JOIN trabajador t ON t.persona_id = p.persona_id
+               LEFT JOIN departamento d ON d.departamento_id = t.departamento_id
+               WHERE p.activo = TRUE"""
+        )
+        filas = cursor.fetchall()
+        cursor.close(); conn.close()
+        return {"success": True, "personas": [
+            {"persona_id": f[0], "rol": f[1], "estado_cuenta": f[2] or "activa", "bloqueada": bool(f[3]),
+             "clave_temporal": bool(f[4]), "departamento": f[5] or "Sin departamento",
+             "ultimo_acceso": f[6].strftime("%d/%m/%Y %H:%M") if f[6] else None}
+            for f in filas
+        ]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        return {"success": False, "mensaje": manejar_error_interno(e, payload=payload)}
+
 
 # ── RESTABLECER CONTRASENA (administrador) ────────────────────────
 # Reemplaza al "olvide mi contrasena" mientras no haya correo configurado: el
