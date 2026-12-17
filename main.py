@@ -107,8 +107,10 @@ _connection_pool = None
 def _crear_pool_conexiones():  # Crea el pool de conexiones (se llama una sola vez)
     global _connection_pool ## Usa la variable global del pool, no una local de la función
     _connection_pool = pool.ThreadedConnectionPool( # Pool seguro para varias peticiones al mismo tiempo
-        minconn=2,   # Abre 2 conexiones desde el inicio y siempre las mantiene
-        maxconn=15,   # Máximo de conexiones abiertas a la vez; la 16ª falla
+        # En servidores normales abre 2 conexiones desde el inicio; en Vercel
+        # (serverless) se configura DB_POOL_MIN=0 para no dejar conexiones fijas.
+        minconn=int(os.getenv("DB_POOL_MIN", "2")),
+        maxconn=int(os.getenv("DB_POOL_MAX", "15")),   # Máximo de conexiones abiertas a la vez
         host=os.getenv("DB_HOST"),   # Servidor de la base (se lee del archivo .env)
         port=os.getenv("DB_PORT"),  # Puerto de conexión 
         dbname=os.getenv("DB_NAME"),   # Nombre de la base de datos
@@ -151,6 +153,11 @@ def get_connection():
     if _connection_pool is None:
         _crear_pool_conexiones()
     conexion_real = _connection_pool.getconn()
+    if conexion_real.closed:
+        # Conexion muerta (p. ej. la instancia serverless estuvo pausada): se
+        # descarta y se pide una nueva.
+        _connection_pool.putconn(conexion_real, close=True)
+        conexion_real = _connection_pool.getconn()
     return _ConexionDelPool(conexion_real, _connection_pool)
 
 # ── RESEND EMAIL ──────────────────────────────────────────────
@@ -392,7 +399,23 @@ scheduler.add_job(revisar_vacaciones_progresivas, "cron", hour=0, minute=5)
 
 @app.on_event("startup")
 def iniciar_scheduler():
-    scheduler.start()
+    # En Vercel (serverless) no hay un proceso permanente: las tareas diarias
+    # las dispara Vercel Cron llamando a /tareas/diarias (ver vercel.json).
+    if not os.getenv("VERCEL"):
+        scheduler.start()
+
+
+@app.get("/tareas/diarias")
+def ejecutar_tareas_diarias(request: Request):
+    """Tareas nocturnas para despliegues serverless. Vercel Cron envia
+    'Authorization: Bearer <CRON_SECRET>'; sin ese secreto no se ejecuta."""
+    secreto = os.getenv("CRON_SECRET") or ""
+    recibido = request.headers.get("authorization", "")
+    if not secreto or not secrets.compare_digest(recibido, f"Bearer {secreto}"):
+        raise HTTPException(status_code=401, detail="No autorizado")
+    revisar_contratos_por_vencer()
+    revisar_vacaciones_progresivas()
+    return {"success": True}
 
 # ── VERIFICACION DE CUENTA (correo de activacion) ───────────────
 FRONTEND_URL = os.getenv("FRONTEND_URL", "https://tu-frontend.vercel.app")
